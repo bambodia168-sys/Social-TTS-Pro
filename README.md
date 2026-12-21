@@ -6,10 +6,10 @@
 
 Social TTS Pro converts Khmer, English, Chinese, and mixed-language scripts into narration for news, education, videos, audiobooks, and character dialogue without paid speech APIs.
 
-**Status:** v0.1.1 — runtime and studio repair candidate; production multilingual synthesis and signing verification remain release gates. See [implementation status](docs/IMPLEMENTATION_STATUS.md).
+**Status:** v0.1.2 — voice consistency and clarity candidate; production multilingual synthesis and signing verification remain release gates. See [implementation status](docs/IMPLEMENTATION_STATUS.md).
 
 ## Product metadata
-- Version: 0.1.1 (development candidate)
+- Version: 0.1.2 (development candidate)
 - Author: Ton Samith
 - Website: https://tonsamith.com
 - Target: Windows x64 and macOS Apple Silicon; Intel macOS shell builds are provided for development, but the pinned Intel speech runtime is not supported yet
@@ -50,5 +50,9 @@ A build is not release-ready until native Windows and macOS build jobs, real Khm
 See [implementation and test status](docs/IMPLEMENTATION_STATUS.md) for setup, completed source, limitations and outstanding release gates.
 
 
-### Runtime setup and repair (v0.1.1)
+### Runtime setup and repair (v0.1.1 and later)
 Use **Models → Repair runtime** to reinstall compatible Python dependencies without removing model weights. On Apple Silicon the app detects existing Homebrew FFmpeg 7 shared libraries; otherwise use **Settings → Choose library folder**. Windows requires compatible FFmpeg 7 shared DLLs. Do not force-link an alternate Homebrew FFmpeg or remove existing models. Use **Check runtime** and then generate a short speech sample.
+
+
+### Character voice consistency (v0.1.2)
+In Studio choose VoxCPM2, the character preset, **Locked**, and **Studio** quality (20 diffusion steps; Fast uses 10 and Maximum 28). Generate a short preview, listen, then **Save this voice** when the speaker is suitable. A local WAV reference is reused across later sentences and scripts with that preset, including language switches. Reset deletes only the selected saved voice. No recordings are uploaded. Each preset has its own slot; no exact identity, pronunciation, or gender/age guarantee is implied. The model can still make mistakes and Maximum is slower. Quality checks detect defective waveforms, not phonetic accuracy. Existing models and runtimes are reused.

@@ -6,10 +6,11 @@ const voices=['Natural','Woman','Man','Child','Senior','Narrator','Lead Characte
 const styles=['News Reader','Conversational','Professional','Educational','Storytelling','Documentary','Announcement'];
 const emotions=['Neutral','Happy','Sad','Serious','Excited','Angry','Whispering'];
 const tones=['Natural','High Pitch','Low Pitch'];
-const fields=['text','language','engine','voice','style','emotion','tone','speed','pause','device','format'];
+const fields=['text','language','engine','voice','quality','consistency','style','emotion','tone','speed','pause','device','format'];
 const messages={studio:'message',models:'modelMessage',queue:'queueMessage',settings:'settingsMessage'};
 const tasks={studio:['studioTask','studioPhase','studioElapsed','progress','studioDetail'],models:['modelTask','modelPhase','modelElapsed','modelProgress','modelDetail'],queue:['queueTask','queuePhase','queueElapsed','queueProgress','queueDetail']};
 const errors={studio:'studioError',models:'modelError',queue:'queueError'};
+let profiles={saved:[],canSave:null};
 let active=null,currentPage='studio',ready=[],audioReady=false,saveTimer,settings={},info={},queueWrites=Promise.resolve();
 const queue=[];
 const busy=()=>Boolean(active);
@@ -20,9 +21,15 @@ function modelState(m){return !m?.model?'Model required':!m.runtime?'Runtime mis
 function update(){
  const vox=$('engine').value==='vox';
  options('voice',vox?voices:voices.slice(0,3));options('style',vox?styles:['News Reader']);options('emotion',vox?emotions:['Neutral']);options('tone',vox?tones:['Natural']);
+ const locked=vox&&$('consistency').value==='Locked',role=$('voice').value,saved=profiles.saved.includes(role);
+ $('voiceProfileControls').hidden=!vox;
+ $('consistency').disabled=busy()||!vox;$('quality').disabled=busy()||!vox;
+ $('voiceProfileStatus').textContent=!locked?'Voice identity may change between sentences.':saved?'Saved profile · reused for every script with this voice.':'First suitable sentence becomes the voice reference. Preview, then save this voice to reuse it.';
+ $('saveVoice').disabled=busy()||!locked||saved||profiles.canSave!==role;
+ $('resetVoice').disabled=busy()||!vox||!saved;
  $('style').disabled=busy()||!vox;$('emotion').disabled=busy()||!vox;$('tone').disabled=busy()||!vox;$('device').disabled=busy()||!vox;if(!vox)$('device').value='cpu';
  for(const id of ['text','language','engine','voice','speed','pause','format','import','save'])$(id).disabled=busy();
- $('capability').textContent=vox?'Voice, emotion and tone are experimental model prompts, not guaranteed presets.':'English-only; advanced delivery controls are unavailable.';
+ $('capability').textContent=vox?'Studio quality uses more synthesis steps. Voice locking reduces drift but does not guarantee pronunciation or identity.':'English-only; advanced delivery controls are unavailable.';
  const installed=ready.find(m=>m.engine===$('engine').value);$('modelStatus').textContent=modelState(installed)+(installed?.error?' · '+installed.error:'');
  $('count').textContent=$('text').value.length.toLocaleString()+' characters';
  $('speedValue').textContent=Number($('speed').value).toFixed(2)+'×';$('pauseValue').textContent=Number($('pause').value).toFixed(2)+' s';
@@ -75,7 +82,7 @@ function updateProgress(e){
 api.progress(updateProgress);
 setInterval(()=>{if(active&&tasks[active.page])$(tasks[active.page][2]).textContent=time((Date.now()-active.start)/1000)+' elapsed';},1000);
 async function refresh(){
- ready=await invoke('status');$('modelList').replaceChildren();
+ profiles=await invoke('voiceProfiles');ready=await invoke('status');$('modelList').replaceChildren();
  for(const m of ready){
   const line=document.createElement('div');line.className='model-row';const desc=document.createElement('div'),title=document.createElement('h3'),p=document.createElement('p'),state=document.createElement('span');
   title.textContent=m.engine==='vox'?'VoxCPM2':'Kokoro 82M';p.textContent=m.engine==='vox'?'Khmer · English · Chinese · expressive voice design':'English · lightweight neural narration';state.className='tag';state.dataset.state=m.error?'error':m.health&&m.model?'ready':'check';state.textContent=modelState(m);desc.append(title,p,state);
@@ -92,6 +99,8 @@ async function refresh(){
  }
  update();
 }
+$('saveVoice').onclick=async()=>{try{profiles=await invoke('saveVoice',$('voice').value);update();msg('studio','Voice saved locally for this character.');}catch(e){showError('studio',e);}};
+$('resetVoice').onclick=async()=>{try{profiles=await invoke('resetVoice',$('voice').value);update();}catch(e){showError('studio',e);}};
 async function save(){await invoke('save',data());}
 for(const id of fields)$(id).addEventListener('input',()=>{update();clearTimeout(saveTimer);saveTimer=setTimeout(()=>save().catch(e=>showError('studio',e)),500);});
 $('save').onclick=()=>save().then(()=>msg('studio','Draft saved locally.')).catch(e=>showError('studio',e));
@@ -121,9 +130,9 @@ $('runQueue').onclick=async()=>{
  try{const result=await invoke('batch',indices.map(i=>queue[i].data));if(result){for(const r of result)if(queue[indices[r.i]])queue[indices[r.i]].state=r.state;const count=result.filter(r=>r.state==='Exported').length;if(count){$('audio').src='studio-audio://preview/audio.wav?t='+Date.now();audioReady=true;}finish('Batch finished. '+count+' exported; failed or interrupted scripts remain available for retry.');}else finish('Batch cancelled.');}
  catch(e){showError('queue',e);finish();}
  for(const item of queue)if(item.state==='Generating')item.state='Interrupted';
- persistQueue();renderQueue();
+ persistQueue();renderQueue();await refresh().catch(e=>showError('queue',e));
 };
-const defaultIds={engine:'Engine',language:'Language',voice:'Voice',style:'Speech type',emotion:'Emotion',tone:'Tone',device:'Compute device',speed:'Speed',pause:'Sentence pause',format:'Export format'};
+const defaultIds={engine:'Engine',language:'Language',voice:'Voice',quality:'Voice quality',consistency:'Voice consistency',style:'Speech type',emotion:'Emotion',tone:'Tone',device:'Compute device',speed:'Speed',pause:'Sentence pause',format:'Export format'};
 function createDefaults(){
  for(const [key,label] of Object.entries(defaultIds)){
   const wrapper=document.createElement('label');wrapper.textContent=label;
@@ -135,7 +144,7 @@ function createDefaults(){
 }
 function displaySettings(){for(const key of Object.keys(defaultIds))if(settings[key]!==undefined)$('default-'+key).value=settings[key];$('defaultFallback').checked=settings.fallback!==false;$('defaultKeepWarm').checked=settings.keepWarm!==false;}
 function getSettings(){const out={};for(const key of Object.keys(defaultIds))out[key]=['speed','pause'].includes(key)?Number($('default-'+key).value):$('default-'+key).value;out.fallback=$('defaultFallback').checked;out.keepWarm=$('defaultKeepWarm').checked;return out;}
-function applySettings(value){for(const id of ['engine','language','speed','pause','device','format'])if(value[id]!==undefined)$(id).value=value[id];update();for(const id of ['voice','style','emotion','tone'])if(value[id]!==undefined&&Array.from($(id).options).some(o=>o.value===value[id]))$(id).value=value[id];update();}
+function applySettings(value){for(const id of ['engine','language','quality','consistency','speed','pause','device','format'])if(value[id]!==undefined)$(id).value=value[id];update();for(const id of ['voice','style','emotion','tone'])if(value[id]!==undefined&&Array.from($(id).options).some(o=>o.value===value[id]))$(id).value=value[id];update();}
 async function readInfo(){info=await invoke('info');$('dataPath').textContent=info.root;$('modelsPath').textContent=info.models;$('diskFree').textContent=info.freeBytes!=null?bytes(info.freeBytes)+' available':'Available disk space unknown';$('ffmpegPath').textContent=info.ffmpeg||'Not detected · choose a folder';$('hardwareInfo').textContent=info.platform+' · '+info.architecture;$('appVersion').textContent='v'+info.version;}
 $('saveSettings').onclick=async()=>{try{settings=await invoke('saveSettings',getSettings());displaySettings();msg('settings','Settings saved.');}catch(e){showError('settings',e);}};
 $('applyDefaults').onclick=async()=>{try{settings=await invoke('saveSettings',getSettings());displaySettings();applySettings(settings);await save();page('studio');msg('studio','Studio defaults applied.');}catch(e){showError('settings',e);}};

@@ -17,6 +17,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - run: python -m pip install numpy
       - run: npm test
       - run: node --check app/main.cjs && node --check app/preload.cjs && node --check app/renderer.js && node --check app/runtime.cjs && node --check app/session.cjs && python -m compileall -q runtime
   runtime-imports-macos-arm64:

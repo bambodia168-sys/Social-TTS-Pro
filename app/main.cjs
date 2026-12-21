@@ -1,7 +1,7 @@
 const {app,BrowserWindow,ipcMain,dialog,protocol,net,shell} = require('electron');
 const fs=require('node:fs'), path=require('node:path'), os=require('node:os'), {pathToFileURL}=require('node:url');
 const {spawn}=require('node:child_process'), {validate,atomicWrite,run}=require('./core.cjs');
-const {ENGINES,PINS,DEFAULTS,findShared,workerEnvironment,findPython,cleanSettings,concise}=require('./runtime.cjs');
+const {VOICES,ENGINES,PINS,DEFAULTS,findShared,workerEnvironment,findPython,cleanSettings,concise}=require('./runtime.cjs');
 const {SpeechSession}=require('./session.cjs');
 protocol.registerSchemesAsPrivileged([{scheme:'studio-audio',privileges:{standard:true,secure:true,supportFetchAPI:true,stream:true}}]);
 const smokeMode=process.argv.includes('--studio-smoke-test');
@@ -10,7 +10,7 @@ if(smokeMode){
  app.setPath('userData',tmp);
  process.on('exit',()=>{try{fs.rmSync(tmp,{recursive:true,force:true});}catch{}});
 }
-let win,root,active=null,lastAudio=null,session=null,settings={...DEFAULTS};
+let win,root,active=null,lastAudio=null,lastVoice=null,session=null,settings={...DEFAULTS};
 const healthy=new Map(), failures=new Map(), recentLogs=[];
 function read(file,fallback){try{return JSON.parse(fs.readFileSync(path.join(root,file),'utf8'));}catch{return fallback;}}
 function log(line){const text=String(line||'').trim();if(!text)return;recentLogs.push(text.slice(-10000));while(recentLogs.length>100)recentLogs.shift();}
@@ -21,6 +21,13 @@ function updateSettings(changes){closeSession();settings=cleanSettings(changes,s
 function pickRuntimeData(){let freeBytes=null;try{const st=fs.statfsSync(root);freeBytes=st.bavail*st.bsize;}catch{}return {root,models:modelRoot(),ffmpeg:findShared(settings),platform:process.platform,architecture:process.arch,version:app.getVersion(),freeBytes};}
 const worker=()=>path.join(app.isPackaged?process.resourcesPath:path.join(__dirname,'..'),'runtime','worker.py');
 const modelRoot=()=>path.join(root,'models');
+function voicePath(voice){
+ if(!VOICES.includes(voice))throw Error('Unknown voice profile.');
+ return path.join(root,'voice-profiles',voice.toLowerCase().replaceAll(' ','-')+'.wav');
+}
+function voiceProfiles(){
+ return {saved:VOICES.filter(v=>fs.existsSync(voicePath(v))),canSave:lastVoice&&fs.existsSync(lastVoice.anchor)?lastVoice.voice:null};
+}
 const runtimeRoot=e=>path.join(root,'runtime',e);
 const python=e=>path.join(runtimeRoot(e),process.platform==='win32'?'Scripts/python.exe':'bin/python');
 const ffmpeg=()=>require('ffmpeg-static').replace('app.asar','app.asar.unpacked');
@@ -93,6 +100,24 @@ app.whenReady().then(()=>{
  root=app.getPath('userData');fs.mkdirSync(root,{recursive:true});settings=cleanSettings(read('settings.json',{}));const savedDir=read('settings.json',{}).ffmpegDir;if(typeof savedDir==='string'&&path.isAbsolute(savedDir))settings.ffmpegDir=savedDir;
  protocol.handle('studio-audio',request=>lastAudio&&new URL(request.url).hostname==='preview'?net.fetch(pathToFileURL(lastAudio).href,{headers:request.headers}):new Response('Not found',{status:404}));
  handle('status',status);
+ handle('voiceProfiles',voiceProfiles);
+ handle('saveVoice',async voice=>{
+  if(active)throw Error('Wait for generation to finish.');
+  const dest=voicePath(voice);
+  if(!lastVoice||lastVoice.voice!==voice||!fs.existsSync(lastVoice.anchor))throw Error('Generate and preview this voice in Locked mode first.');
+  if(fs.existsSync(dest))throw Error('Reset the saved profile before replacing it.');
+  fs.mkdirSync(path.dirname(dest),{recursive:true});
+  fs.copyFileSync(lastVoice.anchor,dest,fs.constants.COPYFILE_EXCL);
+  return voiceProfiles();
+ });
+ handle('resetVoice',async voice=>{
+  if(active)throw Error('Wait for generation to finish.');
+  const dest=voicePath(voice);
+  if(!fs.existsSync(dest))return voiceProfiles();
+  const result=await dialog.showMessageBox(win,{type:'question',buttons:['Cancel','Reset voice'],defaultId:0,cancelId:0,message:'Reset the saved '+voice+' voice?',detail:'Only this reusable voice sample is removed. Existing audio, drafts and downloaded models remain unchanged.'});
+  if(result.response===1)fs.rmSync(dest,{force:true});
+  return voiceProfiles();
+ });
  handle('info',pickRuntimeData);
  handle('settings',()=>settings);
  handle('saveSettings',value=>{if(active)throw Error('Wait for the active operation to finish.');return updateSettings(value);});
@@ -138,17 +163,20 @@ app.whenReady().then(()=>{
   const dir=fs.mkdtempSync(path.join(root,'speech-')),raw=path.join(dir,'raw.wav'),out=path.join(dir,'speech.wav');
   try{
    const device=['auto','cpu','cuda','mps'].includes(d.device)?d.device:'cpu';
+   const locked=e==='vox'&&d.consistency==='Locked';
+   const reference=locked&&fs.existsSync(voicePath(d.voice))?voicePath(d.voice):null;
+   const anchor=path.join(dir,'voice-anchor.wav');
    if(!session||session.worker.dead||session.engine!==e){closeSession();session={engine:e,worker:new SpeechSession(python(e),['-u',worker(),'serve'],workerEnvironment(settings,true),log)};}
    job.session=session.worker;job.proc=session.worker.proc;
-   const result=await session.worker.request({...d,engine:e,models:modelRoot(),output:raw,device,fallback:settings.fallback},event=>emit({...event,engine:e}));
+   const result=await session.worker.request({...d,engine:e,models:modelRoot(),output:raw,device,fallback:settings.fallback,voiceReference:reference,voiceAnchor:locked&&!reference?anchor:null},event=>emit({...event,engine:e}));
    job.session=null;
    if(job.cancelled)throw Error('Cancelled');
    if(result.health)markHealth(e,result.health);
    if(settings.keepWarm)session.worker.idle();else closeSession();
    emit({stage:'encode',message:'Preparing preview audio',percent:99});
-   await call(ffmpeg(),['-hide_banner','-loglevel','error','-y','-i',raw,'-af','atempo='+d.speed+',alimiter=limit=0.95','-ar','48000','-ac','1','-c:a','pcm_s16le',out]);
+   await call(ffmpeg(),['-hide_banner','-loglevel','error','-y','-i',raw,'-af','atempo='+d.speed+',highpass=f=60,alimiter=limit=0.95:level=false','-ar','48000','-ac','1','-c:a','pcm_s16le',out]);
    if(fs.statSync(out).size<=44)throw Error('Empty speech output.');
-   const old=lastAudio;lastAudio=out;
+   const old=lastAudio;lastAudio=out;lastVoice=locked&&!reference&&result.voiceAnchor&&fs.existsSync(anchor)?{voice:d.voice,anchor}:null;
    fs.rmSync(raw,{force:true});if(old)fs.rmSync(path.dirname(old),{recursive:true,force:true});
    return out;
   }catch(error){closeSession();if(!job.cancelled&&!healthy.has(e))markFailure(e,error.message);fs.rmSync(dir,{recursive:true,force:true});throw error;}finally{job.session=null;}
@@ -195,6 +223,8 @@ app.whenReady().then(()=>{
     const result=await win.webContents.executeJavaScript(`(async()=>{
       const $=id=>document.getElementById(id), wait=async(fn)=>{for(let i=0;i<100;i++){if(fn())return;await new Promise(r=>setTimeout(r,80));}throw Error('UI smoke timeout');};
       await wait(()=>document.querySelectorAll('.model-row').length===2&&$('default-speed'));
+      if($('quality').value!=='Studio'||$('consistency').value!=='Locked')throw Error('Voice quality defaults missing');
+      const profiles=await window.studio.voiceProfiles();if(!profiles.ok||profiles.value.saved.length!==0)throw Error('Voice profile state invalid');
       if(!window.studio||document.querySelector('.brand img.logo').naturalWidth<=0)throw Error('Brand or bridge missing');
       document.querySelector('.settings-nav').click();
       if($('settings').hidden)throw Error('Settings failed to open');

@@ -61,3 +61,13 @@ The Kokoro setup explicitly installs its English spaCy model during model instal
 - The user previously verified imports for the pinned stack on Apple Silicon using Homebrew FFmpeg 7. That is not a full synthesis test. Do not rerun model downloads when only repairing runtime dependencies.
 - Intel macOS app packaging is supported; PyTorch 2.8 official macOS wheels do not provide Intel support. This candidate reports that limitation instead of attempting a broken installation. A separate validated Intel inference runtime is still required.
 - No production release is authorized by CI packaging alone. Native installers are explicitly development candidates.
+
+
+# v0.1.2 — voice quality and consistency candidate
+- Retains v0.1.1 settings, download tracking, runtime repair, app icon and direct Studio generation. Uses the same installed model weights, Python environments and application ID.
+- Replaces independent text-only synthesis with VoxCPM2 reference conditioning. Locked (default) takes the first suitable generated sample, trimmed to at most 12 seconds, and passes the same reference file to each later segment. Very short opening sentences may precede the reference. Flexible mode keeps independent generation.
+- Save this voice explicitly saves an approved generated reference to the local preset slot; subsequent locked jobs use it from the first sentence. Reset removes only that slot after confirmation. No automatic profile saving, external uploads or modification of the downloaded weights.
+- Fast/Studio/Maximum use 10/20/28 diffusion steps respectively. Higher steps may help detail, but can take longer; actual quality depends on model and text.
+- Conservative active-speech leveling, peak headroom and 6 ms edge fades reduce level discontinuities without changing pitch. A bounded retry handles invalid, very short, silent or heavily clipped waveforms. Final output includes a gentle high-pass and peak limiter.
+- Unit verification: 12 Node + 15 Python tests (27 total); reference conditioning checked against a mock model and synthetic signals. Source tests do not certify real audible naturalness, Khmer pronunciation, or exact speaker identity. Native CI packaging and actual model-based A/B listening still required.
+- In the original supplied recordings, FFmpeg measured loudness range 6.1 LU for audio.wav and 2.0 LU for News Reading 1.wav. This measures level variation, not pronunciation quality or speaker identity. The user recordings are not included in the repository.

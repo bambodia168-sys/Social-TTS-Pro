@@ -1,13 +1,18 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {spawn} = require('node:child_process');
+const {VOICES}=require('./runtime.cjs');
 const LANGS = new Set(['auto','mixed','km','en','zh']);
 function validate(d) {
   if (!d || typeof d.text !== 'string' || !d.text.trim() || d.text.length > 100000) throw Error('Enter 1–100,000 characters.');
   if (!['vox','kokoro'].includes(d.engine) || !LANGS.has(d.language)) throw Error('Invalid engine or language.');
   if (!Number.isFinite(d.speed) || d.speed < .65 || d.speed > 1.5 || !Number.isFinite(d.pause) || d.pause < 0 || d.pause > 2) throw Error('Invalid timing.');
   if (d.engine === 'kokoro' && (/[\u1780-\u17ff\u3400-\u9fff]/u.test(d.text) || !['auto','en'].includes(d.language))) throw Error('Choose VoxCPM2 for Khmer or Chinese.');
-  return {...d, text:d.text.normalize('NFC')};
+  const voice=d.voice??'Natural',quality=d.quality??'Studio',consistency=d.consistency??'Locked';
+  if(!VOICES.includes(voice)||!['Fast','Studio','Maximum'].includes(quality)||!['Locked','Flexible'].includes(consistency))throw Error('Invalid voice settings.');
+  // Paths used by the worker for references are supplied only by the main process.
+  const {voiceReference,voiceAnchor,...safe}=d;
+  return {...safe,voice,quality,consistency,text:d.text.normalize('NFC')};
 }
 function atomicWrite(file,data) {
   fs.mkdirSync(path.dirname(file),{recursive:true});
@@ -26,3 +31,4 @@ function run(command,args,{input,onLine=()=>{},onSpawn=()=>{},env=process.env}={
   });
 }
 module.exports={validate,atomicWrite,run};
+

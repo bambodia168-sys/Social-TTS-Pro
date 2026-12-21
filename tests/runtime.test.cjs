@@ -35,3 +35,5 @@ test('session cancel rejects pending work',async()=>{
  const session=new SpeechSession(process.execPath,['-e',"process.stdin.resume()"],process.env);
  const work=session.request({});session.close();await assert.rejects(work,/stopped/);
 });
+
+test('voice quality and consistency defaults are validated and persist',()=>{assert.equal(cleanSettings({}).quality,'Studio');assert.equal(cleanSettings({}).consistency,'Locked');assert.equal(cleanSettings({quality:'Maximum'}).quality,'Maximum');assert.equal(cleanSettings({consistency:'Flexible'}).consistency,'Flexible');assert.equal(cleanSettings({quality:'bad'}).quality,'Studio');});

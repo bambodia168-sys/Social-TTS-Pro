@@ -50,6 +50,8 @@ def segments(text):
     return [s.strip() for s in re.split(r"(?<=[។！？!?])\s*|(?<=\.)\s+|\n+", normalize(text)) if s.strip()]
 
 def validate(data):
+    if data.get("quality", "Studio") not in {"Fast", "Studio", "Maximum"} or data.get("consistency", "Locked") not in {"Locked", "Flexible"}:
+        raise ValueError("Invalid voice quality or consistency setting.")
     text = normalize(data["text"])
     if not text or len(text) > 100000: raise ValueError("Enter 1–100,000 characters.")
     engine = data["engine"]
@@ -272,26 +274,52 @@ def synthesize(d):
 def generate_audio(d,engine,target,device,health,chunks,np,sf,torch):
     model,rate=cached_engine(engine,target,device)
     _CACHE.update(health=health,health_engine=engine)
+    if __package__:
+        from .voice import generate_checked, reference_clip, vox_kwargs
+    else:
+        from voice import generate_checked, reference_clip, vox_kwargs
+    locked = engine == "vox" and d.get("consistency","Locked") == "Locked"
+    reference = Path(d["voiceReference"]) if locked and d.get("voiceReference") else None
+    anchor = Path(d["voiceAnchor"]) if locked and d.get("voiceAnchor") else None
+    if anchor:
+        anchor.unlink(missing_ok=True)  # reset on accelerator fallback
+    if reference and not reference.is_file():
+        raise ValueError("Saved voice reference is missing. Reset this voice profile.")
     if engine=="vox":
-        def generate(s):
-            torch.manual_seed(42)
+        def generate(s, attempt):
+            torch.manual_seed(42 + attempt * 997)
             with torch.inference_mode():
-                return model.generate(text=f"({instruction(d)}){s}",cfg_value=2.0,inference_timesteps=10,normalize=False)
+                return model.generate(**vox_kwargs(d,s,reference))
     else:
         voice=str(target/"voices"/("am_michael.pt" if d["voice"]=="Man" else "af_heart.pt"))
-        def generate(s):
-            return np.concatenate([a.detach().cpu().numpy() for _,_,a in model(s,voice=voice,speed=1.0) if a is not None])
+        def generate(s, attempt):
+            parts=[a.detach().cpu().numpy() for _,_,a in model(s,voice=voice,speed=1.0) if a is not None]
+            return np.concatenate(parts) if parts else np.empty(0,dtype=np.float32)
     start=time.monotonic()
     output = Path(d["output"])
-    with sf.SoundFile(output, "w", samplerate=rate, channels=1, subtype="PCM_16") as out:
-        for i, chunk in enumerate(chunks):
-            audio = np.asarray(generate(chunk), dtype=np.float32).reshape(-1)
-            if not audio.size or not np.isfinite(audio).all() or float(np.max(np.abs(audio))) < 1e-6:
-                raise ValueError("Model returned invalid or silent audio.")
-            out.write(np.clip(audio, -.99, .99))
-            if i < len(chunks)-1: out.write(np.zeros(int(rate*float(d["pause"])), dtype=np.float32))
-            report("progress", stage="synthesis", message=f"Sentence {i+1} / {len(chunks)} · {device.upper()}", percent=round((i+1)*95/len(chunks)), sentence=i+1, sentences=len(chunks), etaSeconds=round((time.monotonic()-start)*(len(chunks)-i-1)/(i+1)))
-    report("complete", sample_rate=rate, device=device, health=health)
+    # CLI use without a host-managed anchor still locks each narration.
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="social-voice-") as temp:
+        anchor_path = anchor or Path(temp)/"anchor.wav"
+        with sf.SoundFile(output, "w", samplerate=rate, channels=1, subtype="PCM_16") as out:
+            for i, chunk in enumerate(chunks):
+                def retry(error):
+                    report("progress",stage="synthesis",message=f"Sentence {i+1} / {len(chunks)} · retrying defective waveform: {error}",percent=round(i*95/len(chunks)))
+                try:
+                    audio=generate_checked(lambda attempt:generate(chunk,attempt),rate,retry)
+                except ValueError as exc:
+                    raise ValueError(f"Sentence {i+1}: {exc}") from exc
+                if locked and reference is None:
+                    clip=reference_clip(audio,rate)
+                    if clip is not None:
+                        sf.write(str(anchor_path),clip,rate,subtype="PCM_16")
+                        reference=anchor_path
+                        report("progress",stage="synthesis",message=f"Voice reference established at sentence {i+1}; reusing it for remaining sentences.",percent=round(i*95/len(chunks)))
+                out.write(audio)
+                if i < len(chunks)-1: out.write(np.zeros(int(rate*float(d["pause"])), dtype=np.float32))
+                report("progress", stage="synthesis", message=f"Sentence {i+1} / {len(chunks)} · {device.upper()}"+(" · Voice locked" if reference else ""), percent=round((i+1)*95/len(chunks)), sentence=i+1, sentences=len(chunks), etaSeconds=round((time.monotonic()-start)*(len(chunks)-i-1)/(i+1)))
+    report("complete", sample_rate=rate, device=device, health=health,
+           voiceReference=bool(reference), voiceAnchor=bool(anchor and anchor.is_file()))
 
 def execute(action,data):
     if action=="install": install(data)
