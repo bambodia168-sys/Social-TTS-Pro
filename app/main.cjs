@@ -3,6 +3,7 @@ const fs=require('node:fs'), path=require('node:path'), os=require('node:os'), {
 const {spawn}=require('node:child_process'), {validate,atomicWrite,run}=require('./core.cjs');
 const {VOICES,ENGINES,PINS,DEFAULTS,findShared,workerEnvironment,findPython,cleanSettings,concise}=require('./runtime.cjs');
 const {SpeechSession}=require('./session.cjs');
+const {History}=require('./history.cjs');
 protocol.registerSchemesAsPrivileged([{scheme:'studio-audio',privileges:{standard:true,secure:true,supportFetchAPI:true,stream:true}}]);
 const smokeMode=process.argv.includes('--studio-smoke-test');
 if(smokeMode){
@@ -10,7 +11,7 @@ if(smokeMode){
  app.setPath('userData',tmp);
  process.on('exit',()=>{try{fs.rmSync(tmp,{recursive:true,force:true});}catch{}});
 }
-let win,root,active=null,lastAudio=null,lastVoice=null,session=null,settings={...DEFAULTS};
+let win,root,history,active=null,lastAudio=null,lastVoice=null,session=null,settings={...DEFAULTS};
 const healthy=new Map(), failures=new Map(), recentLogs=[];
 function read(file,fallback){try{return JSON.parse(fs.readFileSync(path.join(root,file),'utf8'));}catch{return fallback;}}
 function log(line){const text=String(line||'').trim();if(!text)return;recentLogs.push(text.slice(-10000));while(recentLogs.length>100)recentLogs.shift();}
@@ -98,7 +99,23 @@ function handle(name,fn){ipcMain.handle('studio:'+name,async(event,...args)=>{
 });}
 app.whenReady().then(()=>{
  root=app.getPath('userData');fs.mkdirSync(root,{recursive:true});settings=cleanSettings(read('settings.json',{}));const savedDir=read('settings.json',{}).ffmpegDir;if(typeof savedDir==='string'&&path.isAbsolute(savedDir))settings.ffmpegDir=savedDir;
- protocol.handle('studio-audio',request=>lastAudio&&new URL(request.url).hostname==='preview'?net.fetch(pathToFileURL(lastAudio).href,{headers:request.headers}):new Response('Not found',{status:404}));
+ history=new History(root);
+ protocol.handle('studio-audio',request=>{
+  const url=new URL(request.url);let file;
+  try{if(url.hostname==='preview'&&url.pathname==='/audio.wav')file=lastAudio;
+   else if(url.hostname==='history')file=history.read(url.pathname.slice(1).replace(/\.wav$/,'')).file;
+  }catch{}
+  return file?net.fetch(pathToFileURL(file).href,{headers:request.headers}):new Response('Not found',{status:404});
+ });
+ handle('historyList',()=>history.list());
+ handle('historyGet',id=>history.get(id));
+ handle('historyDelete',async id=>{
+  if(active)throw Error('Wait for the active operation to finish.');
+  history.read(id);
+  const response=await dialog.showMessageBox(win,{type:'warning',buttons:['Cancel','Delete recording'],defaultId:0,cancelId:0,message:'Delete this recording from History?',detail:'Its local history copy and script will be removed. Previously exported audio and saved voice profiles are not affected.'});
+  if(response.response===1){if(active)throw Error('Wait for the active operation to finish.');history.remove(id);return true;}return false;
+ });
+ handle('historyExport',(id,format)=>exclusive(async call=>exportAudio(call,history.read(id).file,format)));
  handle('status',status);
  handle('voiceProfiles',voiceProfiles);
  handle('saveVoice',async voice=>{
@@ -176,6 +193,7 @@ app.whenReady().then(()=>{
    emit({stage:'encode',message:'Preparing preview audio',percent:99});
    await call(ffmpeg(),['-hide_banner','-loglevel','error','-y','-i',raw,'-af','atempo='+d.speed+',highpass=f=60,alimiter=limit=0.95:level=false','-ar','48000','-ac','1','-c:a','pcm_s16le',out]);
    if(fs.statSync(out).size<=44)throw Error('Empty speech output.');
+   history.add(out,d);
    const old=lastAudio;lastAudio=out;lastVoice=locked&&!reference&&result.voiceAnchor&&fs.existsSync(anchor)?{voice:d.voice,anchor}:null;
    fs.rmSync(raw,{force:true});if(old)fs.rmSync(path.dirname(old),{recursive:true,force:true});
    return out;
@@ -196,14 +214,15 @@ app.whenReady().then(()=>{
   }
   return results;
  }));
- handle('export',format=>exclusive(async(call)=>{
-  if(!lastAudio)throw Error('Generate audio first.');if(!['wav','mp3'].includes(format))throw Error('Unknown format.');
+ async function exportAudio(call,file,format){
+  if(!file)throw Error('Generate audio first.');if(!['wav','mp3'].includes(format))throw Error('Unknown format.');
   const pick=await dialog.showSaveDialog(win,{defaultPath:'Social-TTS-Pro.'+format,filters:[{name:format.toUpperCase(),extensions:[format]}]});
   if(pick.canceled)return null;const dest=pick.filePath;
-  if(format==='wav')fs.copyFileSync(lastAudio,dest);
-  else await call(ffmpeg(),['-hide_banner','-loglevel','error','-y','-i',lastAudio,'-codec:a','libmp3lame','-q:a','2',dest]);
+  if(format==='wav')fs.copyFileSync(file,dest);
+  else await call(ffmpeg(),['-hide_banner','-loglevel','error','-y','-i',file,'-codec:a','libmp3lame','-q:a','2',dest]);
   return dest;
- }));
+ }
+ handle('export',format=>exclusive(call=>exportAudio(call,lastAudio,format)));
  handle('import',async()=>{
   const p=await dialog.showOpenDialog(win,{properties:['openFile'],filters:[{name:'Text scripts',extensions:['txt','md']}]});
   if(p.canceled)return null;
@@ -218,6 +237,10 @@ app.whenReady().then(()=>{
  win.webContents.on('will-navigate',event=>event.preventDefault());
  win.loadFile(path.join(__dirname,'index.html'));
  if(smokeMode){
+  const wav=Buffer.alloc(44+96000);wav.write('RIFF');wav.writeUInt32LE(wav.length-8,4);wav.write('WAVEfmt ',8);wav.writeUInt32LE(16,16);wav.writeUInt16LE(1,20);wav.writeUInt16LE(1,22);wav.writeUInt32LE(48000,24);wav.writeUInt32LE(96000,28);wav.writeUInt16LE(2,32);wav.writeUInt16LE(16,34);wav.write('data',36);wav.writeUInt32LE(96000,40);
+  const fixture=path.join(root,'history-smoke.wav');fs.writeFileSync(fixture,wav);
+  history.add(fixture,{text:'History smoke សួស្តី 你好',engine:'vox',language:'mixed',voice:'Natural',speed:1,pause:.25,style:'News Reader',quality:'Studio',consistency:'Locked'});
+  fs.rmSync(fixture);
   win.webContents.once('did-finish-load',async()=>{
    try{
     const result=await win.webContents.executeJavaScript(`(async()=>{
@@ -226,6 +249,15 @@ app.whenReady().then(()=>{
       if($('quality').value!=='Studio'||$('consistency').value!=='Locked')throw Error('Voice quality defaults missing');
       const profiles=await window.studio.voiceProfiles();if(!profiles.ok||profiles.value.saved.length!==0)throw Error('Voice profile state invalid');
       if(!window.studio||document.querySelector('.brand img.logo').naturalWidth<=0)throw Error('Brand or bridge missing');
+      document.querySelector('[data-page="history"]').click();
+      await wait(()=>$('historyList').textContent.includes('History smoke'));
+      const history=await window.studio.historyList();if(!history.ok||history.value.length!==1||history.value[0].duration!==1)throw Error('History metadata invalid');
+      const recording=$('historyList').querySelector('audio');recording.preload='metadata';recording.load();
+      await wait(()=>recording.readyState>=1);if(Math.abs(recording.duration-1)>0.1)throw Error('History audio failed');
+      $('historySearch').value='not found';$('historySearch').dispatchEvent(new Event('input'));if(!$('historyList').textContent.includes('No matching'))throw Error('History filter failed');
+      $('historySearch').value='';$('historySearch').dispatchEvent(new Event('input'));
+      Array.from($('historyList').querySelectorAll('button')).find(b=>b.textContent==='Reuse script').click();
+      await wait(()=>$('text').value.includes('History smoke')&&!$('studio').hidden);
       document.querySelector('.settings-nav').click();
       if($('settings').hidden)throw Error('Settings failed to open');
       $('default-speed').value='1.2';$('saveSettings').click();
