@@ -1,0 +1,28 @@
+const fs = require('node:fs');
+const path = require('node:path');
+const {spawn} = require('node:child_process');
+const LANGS = new Set(['auto','mixed','km','en','zh']);
+function validate(d) {
+  if (!d || typeof d.text !== 'string' || !d.text.trim() || d.text.length > 100000) throw Error('Enter 1–100,000 characters.');
+  if (!['vox','kokoro'].includes(d.engine) || !LANGS.has(d.language)) throw Error('Invalid engine or language.');
+  if (!Number.isFinite(d.speed) || d.speed < .65 || d.speed > 1.5 || !Number.isFinite(d.pause) || d.pause < 0 || d.pause > 2) throw Error('Invalid timing.');
+  if (d.engine === 'kokoro' && (/[\u1780-\u17ff\u3400-\u9fff]/u.test(d.text) || !['auto','en'].includes(d.language))) throw Error('Choose VoxCPM2 for Khmer or Chinese.');
+  return {...d, text:d.text.normalize('NFC')};
+}
+function atomicWrite(file,data) {
+  fs.mkdirSync(path.dirname(file),{recursive:true});
+  const temp=file+'.tmp';
+  fs.writeFileSync(temp,JSON.stringify(data),'utf8'); fs.renameSync(temp,file);
+}
+function run(command,args,{input,onLine=()=>{},onSpawn=()=>{},env=process.env}={}) {
+  return new Promise((resolve,reject)=>{
+    const p=spawn(command,args,{windowsHide:true,env,stdio:['pipe','pipe','pipe']});
+    onSpawn(p); let pending='', errors='';
+    p.stdout.setEncoding('utf8'); p.stderr.setEncoding('utf8');
+    p.stdout.on('data',chunk=>{pending+=chunk; const lines=pending.split(/\r?\n/); pending=lines.pop(); lines.forEach(onLine);});
+    p.stderr.on('data',chunk=>{errors=(errors+chunk).slice(-4000);});
+    p.on('error',reject); p.on('close',code=>{if(pending) onLine(pending); code===0?resolve():reject(Error(errors.trim()||'Process exited: '+code));});
+    p.stdin.on('error',()=>{}); p.stdin.end(input===undefined?'':JSON.stringify(input));
+  });
+}
+module.exports={validate,atomicWrite,run};

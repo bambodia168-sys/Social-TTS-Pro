@@ -1,0 +1,54 @@
+{
+  "name": "social-tts-pro",
+  "productName": "Social TTS Pro",
+  "version": "0.1.0",
+  "description": "Local multilingual narration studio",
+  "author": "Ton Samith <https://tonsamith.com>",
+  "private": true,
+  "main": "app/main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test tests/*.test.cjs && python -m unittest discover -s tests -p 'test_*.py'",
+    "dist": "electron-builder --publish never"
+  },
+  "dependencies": {
+    "ffmpeg-static": "5.2.0"
+  },
+  "devDependencies": {
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "com.tonsamith.socialttspro",
+    "files": [
+      "app/**/*",
+      "package.json",
+      "node_modules/ffmpeg-static/**/*"
+    ],
+    "asarUnpack": [
+      "node_modules/ffmpeg-static/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "runtime",
+        "to": "runtime",
+        "filter": [
+          "*.py"
+        ]
+      }
+    ],
+    "win": {
+      "target": "nsis"
+    },
+    "mac": {
+      "target": "dmg",
+      "category": "public.app-category.productivity",
+      "identity": null
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "artifactName": "Social-TTS-Pro-${version}-${os}-${arch}.${ext}"
+  }
+}

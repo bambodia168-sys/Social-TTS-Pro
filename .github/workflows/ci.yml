@@ -1,0 +1,65 @@
+name: Build desktop candidates
+on:
+  push:
+    branches: [main, 'development/**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: npm test
+      - run: node --check app/main.cjs && node --check app/preload.cjs && node --check app/renderer.js && python -m compileall -q runtime
+  native-build:
+    needs: tests
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            args: --win --x64
+            name: windows-x64
+          - runner: macos-14
+            args: --mac --arm64
+            name: macos-arm64
+          - runner: macos-15-intel
+            args: --mac --x64
+            name: macos-x64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci --no-audit --no-fund
+      - run: npm run dist -- ${{ matrix.args }}
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: Windows packaged application smoke test
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist/win-unpacked/Social TTS Pro.exe" -ArgumentList "--studio-smoke-test" -PassThru -Wait
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+      - name: macOS packaged application smoke test
+        if: runner.os == 'macOS'
+        run: |
+          binary=$(find dist -path '*/Social TTS Pro.app/Contents/MacOS/Social TTS Pro' -type f | head -1)
+          test -n "$binary"
+          "$binary" --studio-smoke-test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-candidate-${{ matrix.name }}
+          path: |
+            dist/*.dmg
+            dist/*.exe
+          if-no-files-found: error

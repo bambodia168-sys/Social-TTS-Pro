@@ -4,10 +4,10 @@
 
 Social TTS Pro converts Khmer, English, Chinese, and mixed-language scripts into narration for news, education, videos, audiobooks, and character dialogue without paid speech APIs.
 
-**Status:** v0.1.0 — product specification and development scaffolding only. The synthesis application is not yet implemented.
+**Status:** v0.1.0 — development candidate source on the development branch; real synthesis and native installers are not yet verified. See [implementation status](docs/IMPLEMENTATION_STATUS.md).
 
 ## Product metadata
-- Version: 0.1.0 (planned)
+- Version: 0.1.0 (development candidate)
 - Author: Ton Samith
 - Website: https://tonsamith.com
 - Target: Windows and macOS (Apple Silicon and Intel)
@@ -43,3 +43,6 @@ See [docs/PRODUCT_SPEC.md](docs/PRODUCT_SPEC.md) and [docs/ARCHITECTURE.md](docs
 
 ## Release acceptance
 A build is not release-ready until native Windows and macOS build jobs, real Khmer/English/Chinese synthesis, mixed-language tests, no-network offline generation, installer smoke tests, cancel/retry, and export file verification all pass.
+
+## Development candidate
+See [implementation and test status](docs/IMPLEMENTATION_STATUS.md) for setup, completed source, limitations and outstanding release gates.
