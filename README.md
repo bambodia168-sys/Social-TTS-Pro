@@ -1,0 +1,45 @@
+# Social TTS Pro
+
+**Offline-first multilingual text-to-speech studio for Windows and macOS.**
+
+Social TTS Pro converts Khmer, English, Chinese, and mixed-language scripts into narration for news, education, videos, audiobooks, and character dialogue without paid speech APIs.
+
+**Status:** v0.1.0 — product specification and development scaffolding only. The synthesis application is not yet implemented.
+
+## Product metadata
+- Version: 0.1.0 (planned)
+- Author: Ton Samith
+- Website: https://tonsamith.com
+- Target: Windows and macOS (Apple Silicon and Intel)
+- License: Proprietary application (proposed; see LICENSE for the application source). Third-party model/code licenses apply separately.
+
+## Primary workflow
+1. Paste or import text (.txt, .md, .srt, .docx planned).
+2. Set language Auto / Khmer / English / Chinese / Mixed.
+3. Select a voice and speech type (News Reader is default).
+4. Click Generate, listen to preview, and export WAV or MP3.
+5. Optional advanced controls: speed, pitch, pauses, pronunciation, batch queue.
+
+No sign-in, external subscription, repeated consent dialog, or mandatory API keys for local speech generation.
+
+## Organized feature groups
+1. **Text Studio:** editable script, paragraph segmentation, language detection, Khmer Unicode normalization, Chinese punctuation, numerals/dates, per-segment overrides.
+2. **Voice Library:** Man, Woman, Child (only supported voices), Main Character, Supporting Character, Elder, News Anchor; these are preset tags, not guaranteed voice models.
+3. **Speech Type:** News Reader, Conversational, Professional, Educational, Storytelling, Documentary, Announcement.
+4. **Expression:** Neutral, Happy, Sad, Serious, Excited, Angry, Whispering; Shouting and Singing are experimental and hidden unless a tested model supports them.
+5. **Voice Tuning:** pace, pitch, pause, emphasis and output volume. Controls must declare model capability and never silently pretend to work.
+6. **Language Mixing:** auto-detected EN/KM/ZH text spans, per-span synthesis if necessary, silence/crossfade alignment, pronunciation override.
+7. **Preview & Export:** playback and waveform, sentence/regenerate, WAV/MP3 first, later FLAC/SRT timestamps when supported.
+8. **Projects & Batch:** autosave, text/audio drafts, batch queue, retry, per-file progress, cancellation and recovery.
+9. **Models & Settings:** opt-in local model download with checksum, capacity, progress, CPU/GPU selection and fallbacks; optional advanced voice cloning only with rights to the recording.
+
+## Model plan
+- Multilingual premium-quality path: VoxCPM2 (Khmer, English, Chinese; larger local model); verify per-OS runtimes and memory consumption.
+- Faster English/Chinese fallback: MeloTTS (MIT) or Kokoro (Apache-2.0 model), based on benchmarked OS/platform support.
+- Do not claim that MeloTTS or Kokoro provides Khmer.
+- Download models separately; don't bundle large model weights into the installer.
+
+See [docs/PRODUCT_SPEC.md](docs/PRODUCT_SPEC.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Release acceptance
+A build is not release-ready until native Windows and macOS build jobs, real Khmer/English/Chinese synthesis, mixed-language tests, no-network offline generation, installer smoke tests, cancel/retry, and export file verification all pass.
