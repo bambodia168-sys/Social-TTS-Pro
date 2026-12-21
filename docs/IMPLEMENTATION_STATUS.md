@@ -36,3 +36,6 @@ The app uses Electron (instead of the previously proposed Tauri shell) for the i
 - No waveform editor, pronunciation dictionary, project library, per-segment override, model removal UI, or persistence of batch queue in this candidate.
 - Python packages require further transitive version locking and platform-specific runtime QA; model snapshots are pinned at install time rather than to a single audited release revision.
 - No unsigned automatic installation or updater. Release publication remains manual and gated.
+
+## Offline pronunciation and real speech QA
+The Kokoro setup explicitly installs its English spaCy model during model installation rather than letting Misaki download it on first synthesis. Generation fails clearly if that resource is missing. Run `tests/real_speech_smoke.py --models <local-models> --engine vox --output <qa-folder>` with the installed VoxCPM2 runtime Python to generate Khmer, English, Chinese, mixed-language and code-switched samples plus timing metrics. Run with `--engine kokoro` in its own environment for English. Disconnect networking before the test and listen to each actual sample. This script has not been run with weights in the current environment.

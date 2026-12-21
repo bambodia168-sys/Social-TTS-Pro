@@ -110,6 +110,9 @@ def synthesize(d):
             torch.manual_seed(42)
             return model.generate(text=f"({instruction(d)}){s}", cfg_value=2.0, inference_timesteps=10, normalize=False)
     else:
+        import spacy
+        if not spacy.util.is_package("en_core_web_sm"):
+            raise ValueError("English pronunciation resources are missing. Repair Kokoro in Models while online.")
         from kokoro import KModel, KPipeline
         model = KModel(repo_id=MODELS["kokoro"], config=str(target/"config.json"), model=str(target/"kokoro-v1_0.pth"))
         pipe = KPipeline(lang_code="a", model=model, device="cpu")

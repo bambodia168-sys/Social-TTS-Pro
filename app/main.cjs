@@ -53,6 +53,10 @@ app.whenReady().then(()=>{
   }
   emit({message:'Installing local inference dependencies. This may take several minutes.'});
   await call(python(e),['-m','pip','install','--disable-pip-version-check',...(e==='vox'?['voxcpm==2.0.3']:['kokoro==0.9.4','misaki[en]']),'huggingface_hub','soundfile','numpy'],{onLine:l=>emit({message:l.slice(0,160)})});
+  if(e==='kokoro'){
+   emit({message:'Installing English pronunciation resources for offline use.'});
+   await call(python(e),['-m','spacy','download','en_core_web_sm'],{onLine:l=>emit({message:l.slice(0,160)})});
+  }
   await workerCall(call,e,'install',{}); return status();
  }));
  handle('verify',e=>exclusive(async(call)=>{engineCheck(e);await workerCall(call,e,'verify',{});return status();}));
