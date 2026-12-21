@@ -56,6 +56,19 @@ jobs:
           binary=$(find dist -path '*/Social TTS Pro.app/Contents/MacOS/Social TTS Pro' -type f | head -1)
           test -n "$binary"
           "$binary" --studio-smoke-test
+      - name: Verify final macOS DMG signature
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          dmg=$(find dist -maxdepth 1 -name '*.dmg' -type f | head -1)
+          test -n "$dmg"
+          hdiutil verify "$dmg"
+          mount=$(mktemp -d)
+          hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount"
+          trap 'hdiutil detach "$mount"; rmdir "$mount"' EXIT
+          app="$mount/Social TTS Pro.app"
+          test -f "$app/Contents/_CodeSignature/CodeResources"
+          codesign --verify --deep --strict --verbose=2 "$app"
       - uses: actions/upload-artifact@v4
         with:
           name: unsigned-candidate-${{ matrix.name }}
