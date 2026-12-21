@@ -38,12 +38,15 @@
       }
     ],
     "win": {
-      "target": "nsis"
+      "target": "nsis",
+      "icon": "app/assets/icon.png"
     },
     "mac": {
       "target": "dmg",
       "category": "public.app-category.productivity",
-      "identity": null
+      "identity": "-",
+      "icon": "app/assets/icon.png",
+      "notarize": false
     },
     "nsis": {
       "oneClick": false,

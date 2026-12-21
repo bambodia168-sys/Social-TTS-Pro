@@ -106,12 +106,13 @@ app.whenReady().then(()=>{
  });
  handle('save',data=>{if(!data||typeof data.text!=='string'||data.text.length>100000)throw Error('Draft too large or invalid.');atomicWrite(path.join(root,'draft.json'),data);return true;});
  handle('load',()=>{try{return JSON.parse(fs.readFileSync(path.join(root,'draft.json'),'utf8'));}catch{return null;}});
- win=new BrowserWindow({width:1280,height:850,minWidth:820,minHeight:620,backgroundColor:'#10151d',title:'Social TTS Pro',webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
+ win=new BrowserWindow({width:1280,height:850,minWidth:820,minHeight:620,backgroundColor:'#10151d',title:'Social TTS Pro',icon:path.join(__dirname,'assets','icon.png'),webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
+ if(process.platform==='darwin'&&!app.isPackaged)app.dock.setIcon(path.join(__dirname,'assets','icon.png'));
  win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
  win.webContents.on('will-navigate',event=>event.preventDefault());
  win.loadFile(path.join(__dirname,'index.html'));
  if(process.argv.includes('--studio-smoke-test')){
-  win.webContents.once('did-finish-load',async()=>{try{const ok=await win.webContents.executeJavaScript("Boolean(document.querySelector('#generate') && window.studio)");app.exit(ok?0:1);}catch{app.exit(1);}});
+  win.webContents.once('did-finish-load',async()=>{try{const ok=await win.webContents.executeJavaScript("Boolean(document.querySelector('#generate') && window.studio && document.querySelector('.brand img.logo')?.complete && document.querySelector('.brand img.logo')?.naturalWidth > 0)");app.exit(ok?0:1);}catch{app.exit(1);}});
   setTimeout(()=>app.exit(1),20000).unref();
  }
 });

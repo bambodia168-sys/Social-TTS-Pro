@@ -1,3 +1,5 @@
+<p align="center"><img src="app/assets/icon.png" alt="Social TTS Pro" width="144"></p>
+
 # Social TTS Pro
 
 **Offline-first multilingual text-to-speech studio for Windows and macOS.**
