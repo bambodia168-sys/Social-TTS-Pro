@@ -1,8 +1,24 @@
-const {app,BrowserWindow,ipcMain,dialog,protocol,net} = require('electron');
-const fs=require('node:fs'), path=require('node:path'), {pathToFileURL}=require('node:url');
+const {app,BrowserWindow,ipcMain,dialog,protocol,net,shell} = require('electron');
+const fs=require('node:fs'), path=require('node:path'), os=require('node:os'), {pathToFileURL}=require('node:url');
 const {spawn}=require('node:child_process'), {validate,atomicWrite,run}=require('./core.cjs');
+const {ENGINES,PINS,DEFAULTS,findShared,workerEnvironment,findPython,cleanSettings,concise}=require('./runtime.cjs');
+const {SpeechSession}=require('./session.cjs');
 protocol.registerSchemesAsPrivileged([{scheme:'studio-audio',privileges:{standard:true,secure:true,supportFetchAPI:true,stream:true}}]);
-let win, root, active=null, lastAudio=null;
+const smokeMode=process.argv.includes('--studio-smoke-test');
+if(smokeMode){
+ const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'social-tts-smoke-'));
+ app.setPath('userData',tmp);
+ process.on('exit',()=>{try{fs.rmSync(tmp,{recursive:true,force:true});}catch{}});
+}
+let win,root,active=null,lastAudio=null,session=null,settings={...DEFAULTS};
+const healthy=new Map(), failures=new Map(), recentLogs=[];
+function read(file,fallback){try{return JSON.parse(fs.readFileSync(path.join(root,file),'utf8'));}catch{return fallback;}}
+function log(line){const text=String(line||'').trim();if(!text)return;recentLogs.push(text.slice(-10000));while(recentLogs.length>100)recentLogs.shift();}
+function closeSession(){if(session){session.worker.close();session=null;}}
+function markHealth(e,value){healthy.set(e,value);failures.delete(e);}
+function markFailure(e,error){healthy.delete(e);failures.set(e,concise(error));log(error);}
+function updateSettings(changes){closeSession();settings=cleanSettings(changes,settings);atomicWrite(path.join(root,'settings.json'),settings);return settings;}
+function pickRuntimeData(){let freeBytes=null;try{const st=fs.statfsSync(root);freeBytes=st.bavail*st.bsize;}catch{}return {root,models:modelRoot(),ffmpeg:findShared(settings),platform:process.platform,architecture:process.arch,version:app.getVersion(),freeBytes};}
 const worker=()=>path.join(app.isPackaged?process.resourcesPath:path.join(__dirname,'..'),'runtime','worker.py');
 const modelRoot=()=>path.join(root,'models');
 const runtimeRoot=e=>path.join(root,'runtime',e);
@@ -10,72 +26,134 @@ const python=e=>path.join(runtimeRoot(e),process.platform==='win32'?'Scripts/pyt
 const ffmpeg=()=>require('ffmpeg-static').replace('app.asar','app.asar.unpacked');
 const engineCheck=e=>{if(!['vox','kokoro'].includes(e)) throw Error('Unknown engine'); return e;};
 function status(){
- return ['vox','kokoro'].map(engine=>({engine,runtime:fs.existsSync(python(engine)),model:fs.existsSync(path.join(modelRoot(),engine,'.social-model.json'))}));
+ return ENGINES.map(engine=>({engine,runtime:fs.existsSync(python(engine)),model:fs.existsSync(path.join(modelRoot(),engine,'.social-model.json')),health:healthy.get(engine)||null,error:failures.get(engine)||null}));
 }
 function emit(data){if(win&&!win.isDestroyed())win.webContents.send('studio:progress',data);}
 async function exclusive(fn){
  if(active)throw Error('Another operation is already running.');
- const job={cancelled:false,proc:null}; active=job;
+ const job={cancelled:false,proc:null,session:null};active=job;
  const call=async(command,args,opts={})=>{
-  if(job.cancelled) throw Error('Cancelled');
+  if(job.cancelled)throw Error('Cancelled');
   await run(command,args,{...opts,onSpawn:p=>{job.proc=p;if(job.cancelled)p.kill();}});
   if(job.cancelled)throw Error('Cancelled');
  };
  try{return await fn(call,job);}finally{active=null;}
 }
 function stop(){
- if(!active)return; active.cancelled=true; const p=active.proc;
- if(!p||p.exitCode!==null)return;
+ if(!active)return;active.cancelled=true;
+ if(active.session){closeSession();return;}
+ const p=active.proc;if(!p||p.exitCode!==null)return;
  if(process.platform==='win32'&&p.pid){spawn('taskkill',['/pid',String(p.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'}).unref();}
  else p.kill('SIGTERM');
 }
 async function workerCall(call,engine,action,data){
- let done=false,error;
- await call(python(engine),['-u',worker(),action],{input:{...data,engine,models:modelRoot()},env:{...process.env,PYTHONUTF8:'1',...(action==='generate'?{HF_HUB_OFFLINE:'1',TRANSFORMERS_OFFLINE:'1',HF_DATASETS_OFFLINE:'1'}:{})},onLine:line=>{
-  try{const event=JSON.parse(line); if(event.kind==='complete')done=true; if(event.kind==='error')error=event.message; if(event.kind==='progress')emit(event);}catch{}
- }}).catch(e=>{throw Error(error||e.message);});
+ let done=null,error,detail;
+ const env=workerEnvironment(settings,action!=='install');
+ await call(python(engine),['-u',worker(),action],{input:{...data,engine,models:modelRoot()},env,onLine:line=>{
+  try{const event=JSON.parse(line);if(event.kind==='complete')done=event;if(event.kind==='error'){error=event.message;detail=event.detail;log(detail||error);}if(event.kind==='progress')emit({...event,engine});}catch{log(line);}
+ }}).catch(e=>{log(e.message);const failure=Error(error||e.message);failure.detail=detail||e.message;throw failure;});
  if(!done)throw Error('Speech worker exited without completing.');
+ return done;
+}
+function requireCompatiblePlatform(){
+ if(process.platform==='darwin'&&process.arch==='x64')throw Error('This runtime uses PyTorch 2.8 wheels for Apple Silicon. Intel Mac synthesis is not yet supported in this candidate.');
+}
+async function checkRuntime(call,e){
+ engineCheck(e);requireCompatiblePlatform();
+ if(!fs.existsSync(python(e)))throw Error('Install the Python runtime first.');
+ emit({engine:e,stage:'health',message:'Checking Python, PyTorch and speech imports'});
+ try{const result=await workerCall(call,e,'health',{});markHealth(e,result.health);return result.health;}
+ catch(error){markFailure(e,error.message);throw error;}
+}
+async function repairRuntime(call,e){
+ engineCheck(e);requireCompatiblePlatform();closeSession();healthy.delete(e);failures.delete(e);
+ fs.mkdirSync(runtimeRoot(e),{recursive:true});
+ emit({engine:e,stage:'runtime',message:'Preparing isolated Python 3.11 environment'});
+ if(!fs.existsSync(python(e))){
+  const p=findPython();
+  await call(p.command,[...p.args,'-m','venv',runtimeRoot(e)]);
+ }
+ await call(python(e),['-c','import sys,platform; assert sys.version_info[:2] in ((3,11),(3,12)), "Python 3.11 or 3.12 is required"; assert sys.platform != "darwin" or platform.machine()=="arm64", "Use native ARM64 Python on Apple Silicon"']);
+ emit({engine:e,stage:'runtime',message:'Installing compatible runtime packages (may take several minutes)'});
+ const env=workerEnvironment(settings,false);
+ await call(python(e),['-m','pip','install','--disable-pip-version-check',...PINS[e],'huggingface_hub','soundfile','numpy'],{env,onLine:l=>{log(l);emit({engine:e,stage:'runtime',message:l.slice(0,160)});}});
+ if(e==='kokoro'){
+  emit({engine:e,stage:'runtime',message:'Checking offline English pronunciation resources'});
+  try{await call(python(e),['-c','import spacy; spacy.load("en_core_web_sm")'],{env});}
+  catch{await call(python(e),['-m','spacy','download','en_core_web_sm'],{env,onLine:l=>{log(l);emit({engine:e,stage:'runtime',message:l.slice(0,160)});}});}
+ }
+ await call(python(e),['-m','pip','check'],{env,onLine:log});
+ await checkRuntime(call,e);
 }
 function handle(name,fn){ipcMain.handle('studio:'+name,async(event,...args)=>{
  if(!win||event.sender!==win.webContents)throw Error('Unknown sender');
- try{return {ok:true,value:await fn(...args)};}catch(e){return {ok:false,error:e.message};}
+ try{return {ok:true,value:await fn(...args)};}catch(e){log(e.message);return {ok:false,error:concise(e.message),detail:String(e.detail||e.message).slice(-10000)};}
 });}
 app.whenReady().then(()=>{
- root=app.getPath('userData');fs.mkdirSync(root,{recursive:true});
+ root=app.getPath('userData');fs.mkdirSync(root,{recursive:true});settings=cleanSettings(read('settings.json',{}));const savedDir=read('settings.json',{}).ffmpegDir;if(typeof savedDir==='string'&&path.isAbsolute(savedDir))settings.ffmpegDir=savedDir;
  protocol.handle('studio-audio',request=>lastAudio&&new URL(request.url).hostname==='preview'?net.fetch(pathToFileURL(lastAudio).href,{headers:request.headers}):new Response('Not found',{status:404}));
  handle('status',status);
- handle('install',e=>exclusive(async(call)=>{
-  engineCheck(e); fs.mkdirSync(runtimeRoot(e),{recursive:true});
-  emit({message:'Creating isolated Python runtime (Python 3.11 or 3.12 required)'});
-  if(!fs.existsSync(python(e))){
-   const command=process.env.SOCIAL_TTS_PYTHON||(process.platform==='win32'?'py':'python3.11');
-   await call(command,[...(command==='py'?['-3.11']:[]),'-m','venv',runtimeRoot(e)]);
-  }
-  emit({message:'Installing local inference dependencies. This may take several minutes.'});
-  await call(python(e),['-m','pip','install','--disable-pip-version-check',...(e==='vox'?['voxcpm==2.0.3']:['kokoro==0.9.4','misaki[en]']),'huggingface_hub','soundfile','numpy'],{onLine:l=>emit({message:l.slice(0,160)})});
-  if(e==='kokoro'){
-   emit({message:'Installing English pronunciation resources for offline use.'});
-   await call(python(e),['-m','spacy','download','en_core_web_sm'],{onLine:l=>emit({message:l.slice(0,160)})});
-  }
-  await workerCall(call,e,'install',{}); return status();
+ handle('info',pickRuntimeData);
+ handle('settings',()=>settings);
+ handle('saveSettings',value=>{if(active)throw Error('Wait for the active operation to finish.');return updateSettings(value);});
+ handle('chooseFfmpeg',async()=>{
+  if(active)throw Error('Wait for the active operation to finish.');
+  const folder=await dialog.showOpenDialog(win,{title:'Select the FFmpeg 7 shared library folder',properties:['openDirectory']});
+  if(folder.canceled)return pickRuntimeData();
+  const rootDir=folder.filePaths[0];
+  const found=[rootDir,path.join(rootDir,'lib'),path.join(rootDir,'bin')].find(d=>require('./runtime.cjs').libraries(d));
+  if(!found)throw Error('Select a directory with FFmpeg 7 shared libraries, not a static executable.');
+  closeSession();healthy.clear();settings.ffmpegDir=found;atomicWrite(path.join(root,'settings.json'),settings);return pickRuntimeData();
+ });
+ handle('openData',()=>shell.openPath(root));
+ handle('logs',()=>recentLogs.join('\n\n'));
+ handle('loadQueue',()=>read('queue.json',[]));
+ handle('saveQueue',items=>{
+  if(!Array.isArray(items)||items.length>100)throw Error('Invalid queue.');
+  const safe=items.map(item=>({data:validate(item.data),state:['Queued','Generating','Exported','Failed','Cancelled','Interrupted'].includes(item.state)?item.state:'Queued'}));
+  atomicWrite(path.join(root,'queue.json'),safe);return true;
+ });
+ handle('check',e=>exclusive(async call=>{await checkRuntime(call,e);return status();}));
+ handle('repair',e=>exclusive(async call=>{
+  try{await repairRuntime(call,e);return status();}catch(error){markFailure(e,error.message);throw error;}
  }));
- handle('verify',e=>exclusive(async(call)=>{engineCheck(e);await workerCall(call,e,'verify',{});return status();}));
+ handle('install',e=>exclusive(async call=>{
+  try{
+   await repairRuntime(call,e);
+  }catch(error){markFailure(e,error.message);throw error;}
+  emit({engine:e,stage:'verify',message:'Checking existing downloaded model files'});
+  await workerCall(call,e,'install',{});return status();
+ }));
+ handle('removeModel',e=>exclusive(async()=>{
+  engineCheck(e);
+  const result=await dialog.showMessageBox(win,{type:'warning',buttons:['Cancel','Remove model'],defaultId:0,cancelId:0,message:'Remove the downloaded '+(e==='vox'?'VoxCPM2':'Kokoro')+' weights?',detail:'This deletes only this engine’s model files and partial downloads. The Python runtime, drafts, settings and other models are preserved.'});
+  if(result.response!==1)return status();
+  closeSession();fs.rmSync(path.join(modelRoot(),e),{recursive:true,force:true});return status();
+ }));
+ handle('verify',e=>exclusive(async call=>{engineCheck(e);emit({engine:e,stage:'verify',message:'Verifying model integrity'});await workerCall(call,e,'verify',{});return status();}));
  handle('cancel',()=>{stop();return true;});
- async function generateSpeech(call,d){
-  d=validate(d);const e=d.engine;engineCheck(e);
-  if(!fs.existsSync(python(e)))throw Error('Install this engine in Models first.');
+ async function generateSpeech(call,d,job){
+  d=validate(d);const e=d.engine;engineCheck(e);requireCompatiblePlatform();
+  if(!fs.existsSync(python(e))||!fs.existsSync(path.join(modelRoot(),e,'.social-model.json')))throw Error('Install this model and runtime in Models first.');
   const dir=fs.mkdtempSync(path.join(root,'speech-')),raw=path.join(dir,'raw.wav'),out=path.join(dir,'speech.wav');
   try{
-   await workerCall(call,e,'generate',{...d,output:raw,device:['cpu','cuda','mps'].includes(d.device)?d.device:'cpu'});
-   emit({message:'Preparing preview audio',percent:99});
+   const device=['auto','cpu','cuda','mps'].includes(d.device)?d.device:'cpu';
+   if(!session||session.worker.dead||session.engine!==e){closeSession();session={engine:e,worker:new SpeechSession(python(e),['-u',worker(),'serve'],workerEnvironment(settings,true),log)};}
+   job.session=session.worker;job.proc=session.worker.proc;
+   const result=await session.worker.request({...d,engine:e,models:modelRoot(),output:raw,device,fallback:settings.fallback},event=>emit({...event,engine:e}));
+   job.session=null;
+   if(job.cancelled)throw Error('Cancelled');
+   if(result.health)markHealth(e,result.health);
+   if(settings.keepWarm)session.worker.idle();else closeSession();
+   emit({stage:'encode',message:'Preparing preview audio',percent:99});
    await call(ffmpeg(),['-hide_banner','-loglevel','error','-y','-i',raw,'-af','atempo='+d.speed+',alimiter=limit=0.95','-ar','48000','-ac','1','-c:a','pcm_s16le',out]);
    if(fs.statSync(out).size<=44)throw Error('Empty speech output.');
    const old=lastAudio;lastAudio=out;
    fs.rmSync(raw,{force:true});if(old)fs.rmSync(path.dirname(old),{recursive:true,force:true});
    return out;
-  }catch(e){fs.rmSync(dir,{recursive:true,force:true});throw e;}
+  }catch(error){closeSession();if(!job.cancelled&&!healthy.has(e))markFailure(e,error.message);fs.rmSync(dir,{recursive:true,force:true});throw error;}finally{job.session=null;}
  }
- handle('generate',d=>exclusive(async(call)=>{await generateSpeech(call,d);return 'studio-audio://preview/audio.wav?t='+Date.now();}));
+ handle('generate',d=>exclusive(async(call,job)=>{await generateSpeech(call,d,job);return 'studio-audio://preview/audio.wav?t='+Date.now();}));
  handle('batch',entries=>exclusive(async(call,job)=>{
   if(!Array.isArray(entries)||entries.length<1||entries.length>100)throw Error('Queue must contain 1–100 scripts.');
   entries.forEach(validate);
@@ -85,7 +163,7 @@ app.whenReady().then(()=>{
   for(let i=0;i<entries.length;i++){
    if(job.cancelled)break;
    emit({message:'Queue item '+(i+1)+' / '+entries.length,batchIndex:i,state:'Generating'});
-   try{const out=await generateSpeech(call,entries[i]);const dest=path.join(pick.filePaths[0],'Social-TTS-'+Date.now()+'-'+(i+1)+'.wav');fs.copyFileSync(out,dest);results.push({i,state:'Exported',file:dest});emit({batchIndex:i,state:'Exported',message:'Exported '+path.basename(dest)});}
+   try{const out=await generateSpeech(call,entries[i],job);const dest=path.join(pick.filePaths[0],'Social-TTS-'+Date.now()+'-'+(i+1)+'.wav');fs.copyFileSync(out,dest);results.push({i,state:'Exported',file:dest});emit({batchIndex:i,state:'Exported',message:'Exported '+path.basename(dest)});}
    catch(e){results.push({i,state:job.cancelled?'Cancelled':'Failed',error:e.message});emit({batchIndex:i,state:job.cancelled?'Cancelled':'Failed',message:e.message});}
   }
   return results;
@@ -111,10 +189,34 @@ app.whenReady().then(()=>{
  win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
  win.webContents.on('will-navigate',event=>event.preventDefault());
  win.loadFile(path.join(__dirname,'index.html'));
- if(process.argv.includes('--studio-smoke-test')){
-  win.webContents.once('did-finish-load',async()=>{try{const ok=await win.webContents.executeJavaScript("Boolean(document.querySelector('#generate') && window.studio && document.querySelector('.brand img.logo')?.complete && document.querySelector('.brand img.logo')?.naturalWidth > 0)");app.exit(ok?0:1);}catch{app.exit(1);}});
-  setTimeout(()=>app.exit(1),20000).unref();
+ if(smokeMode){
+  win.webContents.once('did-finish-load',async()=>{
+   try{
+    const result=await win.webContents.executeJavaScript(`(async()=>{
+      const $=id=>document.getElementById(id), wait=async(fn)=>{for(let i=0;i<100;i++){if(fn())return;await new Promise(r=>setTimeout(r,80));}throw Error('UI smoke timeout');};
+      await wait(()=>document.querySelectorAll('.model-row').length===2&&$('default-speed'));
+      if(!window.studio||document.querySelector('.brand img.logo').naturalWidth<=0)throw Error('Brand or bridge missing');
+      document.querySelector('.settings-nav').click();
+      if($('settings').hidden)throw Error('Settings failed to open');
+      $('default-speed').value='1.2';$('saveSettings').click();
+      await wait(()=>$('settingsMessage').textContent.includes('Settings saved'));
+      const saved=await window.studio.settings();if(!saved.ok||saved.value.speed!==1.2)throw Error('Settings persistence failed');
+      document.querySelector('[data-page="studio"]').click();
+      $('text').value='Test Khmer: សួស្តី';$('text').dispatchEvent(new Event('input'));
+      $('generate').click();
+      await wait(()=>$('message').textContent.includes('Install this model')||$('message').textContent.includes('Intel Mac synthesis'));
+      if($('studio').hidden||!$('queue').hidden)throw Error('Generate navigated to queue');
+      $('addQueue').click();document.querySelector('[data-page="queue"]').click();
+      await wait(()=>$('queueList').textContent.includes('Test Khmer'));
+      return true;
+    })()`);
+    app.exit(result?0:1);
+   }catch(e){console.error(e);app.exit(1);}
+  });
+  setTimeout(()=>app.exit(1),30000).unref();
  }
+
 });
-app.on('before-quit',stop);
+app.on('before-quit',()=>{stop();closeSession();});
 app.on('window-all-closed',()=>app.quit());
+

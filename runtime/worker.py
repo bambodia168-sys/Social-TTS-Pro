@@ -6,6 +6,21 @@ from pathlib import Path
 import re
 import sys
 import unicodedata
+import time
+import threading
+import fnmatch
+import platform
+import traceback
+from importlib.metadata import version
+
+# Keep Windows DLL search handles alive for TorchCodec.
+_DLL_HANDLES = []
+if sys.platform == "win32":
+    directory = os.environ.get("SOCIAL_TTS_FFMPEG_DIR")
+    if directory and Path(directory).is_dir():
+        _DLL_HANDLES.append(os.add_dll_directory(directory))
+_CACHE = {}
+_REPORT_LOCK = threading.Lock()
 
 MODELS = {"vox": "openbmb/VoxCPM2", "kokoro": "hexgrad/Kokoro-82M"}
 LANGS = {"auto", "km", "en", "zh", "mixed"}
@@ -15,7 +30,8 @@ EMOTIONS = {"Neutral", "Happy", "Sad", "Serious", "Excited", "Angry", "Whisperin
 TONES = {"Natural", "High Pitch", "Low Pitch"}
 
 def report(kind, **values):
-    print(json.dumps({"kind": kind, **values}, ensure_ascii=True), flush=True)
+    with _REPORT_LOCK:
+        print(json.dumps({"kind": kind, **values}, ensure_ascii=True), flush=True)
 
 def normalize(text):
     return unicodedata.normalize("NFC", text.replace("\r\n", "\n").replace("\r", "\n")).strip()
@@ -58,24 +74,110 @@ def digest(path):
 def files_in(path):
     return sorted(p for p in path.rglob("*") if p.is_file() and ".cache" not in p.relative_to(path).parts and p.name != ".social-model.json")
 
+def download_progress(completed, current, total, elapsed, transferred, files_done, files_total, waiting=False):
+    downloaded = max(0, completed + current)
+    if total is not None:
+        downloaded = min(downloaded, total)
+    speed = max(0, transferred / max(elapsed, 0.001))
+    remaining = max(0, total - downloaded) if total is not None else None
+    return dict(stage="download", downloadedBytes=downloaded, totalBytes=total,
+                remainingBytes=remaining, bytesPerSecond=round(speed) if not waiting else 0,
+                etaSeconds=round(remaining/speed) if remaining is not None and speed > 0 and not waiting else None,
+                percent=round(100*downloaded/total, 1) if total else None,
+                filesDone=files_done, filesTotal=files_total, waiting=waiting)
+
 def install(data):
-    from huggingface_hub import HfApi, snapshot_download
+    from huggingface_hub import HfApi, hf_hub_download
+    from tqdm.auto import tqdm
     root = Path(data["models"])
     engine = data["engine"]
     target = root / engine
     target.mkdir(parents=True, exist_ok=True)
     repo = MODELS[engine]
-    revision = HfApi().model_info(repo).sha
-    report("progress", message="Downloading model snapshot " + revision[:10])
+    report("progress", stage="verify", message="Checking any existing model files")
+    try:
+        verify(root, engine, True)
+        report("progress", stage="verify", message="Existing model verified; no download required.")
+        report("complete", reused=True)
+        return
+    except (OSError, ValueError, KeyError): pass
+    # Keep the chosen revision across cancelled downloads. Hugging Face local_dir caches
+    # incomplete HTTP transfers, and a retry asks for the same immutable revision.
+    journal = target / ".cache" / "social-download.json"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    report("progress", stage="metadata", message="Fetching model file inventory")
+    try:
+        revision = json.loads(journal.read_text(encoding="utf-8"))["revision"]
+    except (OSError, ValueError, KeyError): revision = None
+    info = HfApi().model_info(repo, revision=revision, files_metadata=True)
+    revision = info.sha
+    if not revision: raise ValueError("Model revision could not be resolved.")
+    journal.write_text(json.dumps({"revision":revision}), encoding="utf-8")
     patterns = None if engine == "vox" else ["config.json","kokoro-v1_0.pth","voices/af_heart.pt","voices/am_michael.pt","README.md","LICENSE*"]
-    snapshot_download(repo_id=repo, revision=revision, local_dir=target, allow_patterns=patterns)
-    report("progress", message="Recording model file integrity")
-    manifest = {"revision":revision,"repository":repo,"files":{str(p.relative_to(target).as_posix()):digest(p) for p in files_in(target)}}
-    if not manifest["files"]: raise ValueError("No model files downloaded.")
-    tmp = target / ".social-model.tmp"
-    tmp.write_text(json.dumps(manifest), encoding="utf-8")
-    tmp.replace(target / ".social-model.json")
-    report("complete", revision=revision)
+    entries = [(f.rfilename, f.size) for f in info.siblings if patterns is None or any(fnmatch.fnmatch(f.rfilename,p) for p in patterns)]
+    if not entries: raise ValueError("No model files found.")
+    for name, _ in entries:
+        if not (target / name).resolve().is_relative_to(target.resolve()):
+            raise ValueError("Invalid model path.")
+    total = sum(size for _,size in entries) if all(isinstance(size,int) for _,size in entries) else None
+    completed = transferred = 0
+    start = time.monotonic()
+    manifest = {}
+    for i,(name,size) in enumerate(entries):
+        state={"n":0,"initial":None,"last":time.monotonic(),"sent":0,"transferred":0}
+        lock=threading.Lock()
+        stop=threading.Event()
+        def publish(force=False):
+            now=time.monotonic()
+            with lock:
+                if not force and now-state["sent"] < .35: return
+                state["sent"]=now
+                waiting=now-state["last"]>=30
+                values=download_progress(completed,state["n"],total,now-start,transferred+state["transferred"],i,len(entries),waiting)
+            report("progress", message=("Waiting for data · " if waiting else "Downloading · ")+name, file=name, **values)
+        class FileProgress(tqdm):
+            def __init__(self,*args,**kwargs):
+                kwargs["disable"]=False
+                super().__init__(*args,**kwargs)
+                with lock:
+                    state["n"]=max(0,int(self.n))
+                    state["initial"]=state["n"]
+                publish(True)
+            def update(self,n=1):
+                result=super().update(n)
+                with lock:
+                    count=max(0,int(self.n))
+                    if count>state["n"]:
+                        state["transferred"]+=count-state["n"]
+                        state["last"]=time.monotonic()
+                    state["n"]=count
+                publish()
+                return result
+        def heartbeat():
+            while not stop.wait(2): publish(True)
+        publish(True)
+        thread=threading.Thread(target=heartbeat,daemon=True);thread.start()
+        try:
+            local=Path(hf_hub_download(repo_id=repo,filename=name,revision=revision,local_dir=target,tqdm_class=FileProgress))
+        finally:
+            stop.set();thread.join()
+        if local.resolve() != (target/name).resolve(): raise ValueError("Unexpected model path.")
+        actual=local.stat().st_size
+        if size is not None and actual != size: raise ValueError("Incomplete model file: "+name)
+        completed+=actual;transferred+=state["transferred"]
+        report("progress",message="Downloaded · "+name,file=name,**download_progress(completed,0,total,time.monotonic()-start,transferred,i+1,len(entries)))
+        # Keep hashing in its own truthful stage; no model ready signal yet.
+        manifest[name]=None
+    report("progress", stage="verify", message="Verifying model integrity")
+    for i,name in enumerate(manifest):
+        manifest[name]=digest(target/name)
+        report("progress",stage="verify",message=f"Verifying file {i+1} / {len(manifest)}",percent=round(100*(i+1)/len(manifest),1))
+    record={"revision":revision,"repository":repo,"files":manifest}
+    tmp=target/".social-model.tmp"
+    tmp.write_text(json.dumps(record),encoding="utf-8")
+    tmp.replace(target/".social-model.json")
+    journal.unlink(missing_ok=True)
+    report("complete",revision=revision)
 
 def verify(root, engine, full=False):
     target = Path(root) / engine
@@ -90,36 +192,96 @@ def verify(root, engine, full=False):
 def instruction(d):
     return ", ".join([d["voice"], d["style"], d["emotion"], d["tone"], "clear pronunciation, consistent voice"])
 
-def synthesize(d):
-    text = validate(d)
-    engine = d["engine"]
-    target = verify(d["models"], engine)
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    os.environ["TRANSFORMERS_OFFLINE"] = "1"
-    import numpy as np
-    import soundfile as sf
-    chunks = segments(text)
-    if not chunks: raise ValueError("No speech text.")
-    report("progress", message="Loading local model", percent=0)
+def runtime_health(engine):
+    import torch
+    if not callable(getattr(torch.jit,"script",None)):
+        raise RuntimeError("PyTorch JIT script is unavailable. Repair runtime.")
+    if version("torch").split("+")[0] != "2.8.0":
+        raise RuntimeError("This candidate requires PyTorch 2.8.0. Repair runtime.")
+    import numpy
+    import soundfile
     if engine == "vox":
+        import torchaudio
+        import torchcodec
         from voxcpm import VoxCPM
-        import torch
-        model = VoxCPM.from_pretrained(str(target), load_denoiser=False, local_files_only=True, optimize=False, device=d.get("device","cpu"))
-        rate = int(model.tts_model.sample_rate)
-        def generate(s):
-            torch.manual_seed(42)
-            return model.generate(text=f"({instruction(d)}){s}", cfg_value=2.0, inference_timesteps=10, normalize=False)
+        if version("torchaudio").split("+")[0] != "2.8.0" or version("torchcodec") != "0.7.0":
+            raise RuntimeError("Incompatible TorchAudio or TorchCodec. Repair runtime.")
     else:
         import spacy
-        if not spacy.util.is_package("en_core_web_sm"):
-            raise ValueError("English pronunciation resources are missing. Repair Kokoro in Models while online.")
         from kokoro import KModel, KPipeline
-        model = KModel(repo_id=MODELS["kokoro"], config=str(target/"config.json"), model=str(target/"kokoro-v1_0.pth"))
-        pipe = KPipeline(lang_code="a", model=model, device="cpu")
-        voice = str(target/"voices"/("am_michael.pt" if d["voice"] == "Man" else "af_heart.pt"))
-        rate = 24000
+        if not spacy.util.is_package("en_core_web_sm"):
+            raise ValueError("English pronunciation resources are missing. Repair Kokoro.")
+        # Load actual spaCy resources, not merely package metadata.
+        spacy.load("en_core_web_sm")
+    return dict(torch=torch.__version__,python=platform.python_version(),architecture=platform.machine(),
+                mps=bool(torch.backends.mps.is_available()),cuda=bool(torch.cuda.is_available()))
+
+def select_device(requested, health, fallback):
+    if requested=="auto": return "cuda" if health["cuda"] else "mps" if health["mps"] else "cpu"
+    if requested=="cpu" or health.get(requested,False): return requested
+    if fallback: return "cpu"
+    raise ValueError("Selected compute device is unavailable. Select CPU or enable fallback.")
+
+def cached_engine(engine, target, device):
+    revision=json.loads((target/".social-model.json").read_text(encoding="utf-8")).get("revision")
+    key=(engine,str(target),revision,device)
+    if _CACHE.get("key")==key:
+        report("progress",stage="load",message="Reusing loaded speech model")
+        return _CACHE["model"],_CACHE["rate"]
+    _CACHE.clear()
+    report("progress",stage="load",message="Loading local model")
+    if engine=="vox":
+        from voxcpm import VoxCPM
+        model=VoxCPM.from_pretrained(str(target),load_denoiser=False,local_files_only=True,optimize=False,device=device)
+        rate=int(model.tts_model.sample_rate)
+    else:
+        from kokoro import KModel,KPipeline
+        model=KModel(repo_id=MODELS["kokoro"],config=str(target/"config.json"),model=str(target/"kokoro-v1_0.pth"))
+        model=KPipeline(lang_code="a",model=model,device="cpu")
+        rate=24000
+    _CACHE.update(key=key,model=model,rate=rate)
+    return model,rate
+
+def synthesize(d):
+    text=validate(d)
+    engine=d["engine"]
+    target=verify(d["models"],engine)
+    os.environ["HF_HUB_OFFLINE"]="1"
+    os.environ["TRANSFORMERS_OFFLINE"]="1"
+    import numpy as np
+    import soundfile as sf
+    import torch
+    health=_CACHE.get("health")
+    if not health or _CACHE.get("health_engine")!=engine:
+        report("progress",stage="health",message="Checking speech runtime")
+        health=runtime_health(engine)
+    device=select_device(d.get("device","cpu"),health,d.get("fallback",True)) if engine=="vox" else "cpu"
+    chunks=segments(text)
+    if not chunks: raise ValueError("No speech text.")
+    try:
+        generate_audio(d,engine,target,device,health,chunks,np,sf,torch)
+    except Exception as exc:
+        # Do not hide invalid weights, dependency or input failures as GPU fallbacks.
+        if device=="cpu" or not d.get("fallback",True) or not re.search(r"mps|cuda|metal|out of memory|backend|not implemented|device type",str(exc),re.I): raise
+        _CACHE.clear()
+        if device=="mps": torch.mps.empty_cache()
+        if device=="cuda": torch.cuda.empty_cache()
+        report("progress",stage="load",message="Accelerator unavailable for this job; retrying on CPU")
+        generate_audio(d,engine,target,"cpu",health,chunks,np,sf,torch)
+
+def generate_audio(d,engine,target,device,health,chunks,np,sf,torch):
+    model,rate=cached_engine(engine,target,device)
+    _CACHE.update(health=health,health_engine=engine)
+    if engine=="vox":
         def generate(s):
-            return np.concatenate([a.detach().cpu().numpy() for _,_,a in pipe(s, voice=voice, speed=1.0) if a is not None])
+            torch.manual_seed(42)
+            with torch.inference_mode():
+                return model.generate(text=f"({instruction(d)}){s}",cfg_value=2.0,inference_timesteps=10,normalize=False)
+    else:
+        voice=str(target/"voices"/("am_michael.pt" if d["voice"]=="Man" else "af_heart.pt"))
+        def generate(s):
+            return np.concatenate([a.detach().cpu().numpy() for _,_,a in model(s,voice=voice,speed=1.0) if a is not None])
+    start=time.monotonic()
     output = Path(d["output"])
     with sf.SoundFile(output, "w", samplerate=rate, channels=1, subtype="PCM_16") as out:
         for i, chunk in enumerate(chunks):
@@ -128,24 +290,32 @@ def synthesize(d):
                 raise ValueError("Model returned invalid or silent audio.")
             out.write(np.clip(audio, -.99, .99))
             if i < len(chunks)-1: out.write(np.zeros(int(rate*float(d["pause"])), dtype=np.float32))
-            report("progress", message=f"Sentence {i+1} / {len(chunks)}", percent=round((i+1)*100/len(chunks)))
-    report("complete", sample_rate=rate)
+            report("progress", stage="synthesis", message=f"Sentence {i+1} / {len(chunks)} · {device.upper()}", percent=round((i+1)*95/len(chunks)), sentence=i+1, sentences=len(chunks), etaSeconds=round((time.monotonic()-start)*(len(chunks)-i-1)/(i+1)))
+    report("complete", sample_rate=rate, device=device, health=health)
 
-def main():
-    action = sys.argv[1]
-    data = json.load(sys.stdin)
-    # Events are JSON lines; the host ignores third-party log lines.
-    if action == "install":
-        install(data)
-    elif action == "verify":
-        verify(data["models"], data["engine"], True)
+def execute(action,data):
+    if action=="install": install(data)
+    elif action=="verify":
+        verify(data["models"],data["engine"],True)
         report("complete")
-    elif action == "generate":
-        synthesize(data)
+    elif action=="health":
+        report("complete",health=runtime_health(data["engine"]))
+    elif action=="generate": synthesize(data)
     else: raise ValueError("Unknown operation.")
 
-if __name__ == "__main__":
+def main():
+    action=sys.argv[1]
+    if action=="serve":
+        # A single sequential worker process; keep weights warm until the host shuts it down.
+        for line in sys.stdin:
+            try: execute("generate",json.loads(line))
+            except Exception as exc:
+                _CACHE.clear()
+                report("error",message=str(exc),detail=traceback.format_exc()[-10000:])
+    else: execute(action,json.load(sys.stdin))
+
+if __name__=="__main__":
     try: main()
     except Exception as exc:
-        report("error", message=str(exc))
+        report("error",message=str(exc),detail=traceback.format_exc()[-10000:])
         sys.exit(1)

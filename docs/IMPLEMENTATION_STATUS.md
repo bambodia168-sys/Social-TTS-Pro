@@ -39,3 +39,25 @@ The app uses Electron (instead of the previously proposed Tauri shell) for the i
 
 ## Offline pronunciation and real speech QA
 The Kokoro setup explicitly installs its English spaCy model during model installation rather than letting Misaki download it on first synthesis. Generation fails clearly if that resource is missing. Run `tests/real_speech_smoke.py --models <local-models> --engine vox --output <qa-folder>` with the installed VoxCPM2 runtime Python to generate Khmer, English, Chinese, mixed-language and code-switched samples plus timing metrics. Run with `--engine kokoro` in its own environment for English. Disconnect networking before the test and listen to each actual sample. This script has not been run with weights in the current environment.
+
+
+# v0.1.1 — runtime and studio repair candidate
+
+## Changes
+- Retains the official app icon and existing application ID/data paths.
+- Adds a dedicated bottom-left Settings page for defaults, device/fallback, warm runtime, export format, local storage, FFmpeg library selection and diagnostics.
+- Generate starts directly in Studio, including when the runtime needs a check; the batch queue is separate. Jobs persist locally, interrupted items are recoverable, completed items are skipped on retry.
+- Model Manager separates install/resume, repair runtime, check runtime, verify files and explicitly confirmed model removal. Runtime presence is not the same as a valid runtime.
+- Model downloads pin a resolved revision during retries, request file metadata, report byte counts, percentage, transfer rate, remaining bytes, ETA and per-file progress. When total bytes are unknown the progress bar is indeterminate. A 30-second lack of reported byte advancement is labelled waiting, not a proven network failure. Cancellation preserves the Hugging Face local download cache for retry.
+- VoxCPM2 2.0.3 uses the Apple Silicon compatibility candidate torch 2.8.0 / torchaudio 2.8.0 / torchcodec 0.7.0. Kokoro 0.9.4 uses torch 2.8.0. Runtime repair leaves the model directory untouched. Import checks require actual JIT, TorchCodec and speech engine imports. Kokoro checks that the English spaCy model loads.
+- The app detects Homebrew FFmpeg 7 shared libraries on macOS or a user-selected shared-library folder; the subprocess gets the relevant library path. This does not replace the system's default FFmpeg. Shared FFmpeg still needs to be installed; the packaged static FFmpeg executable is for output encoding only.
+- A sequential persistent speech worker reuses the loaded model for compatible requests. One model is retained at a time, for at most five minutes idle, unless disabled in Settings. A device-specific failure can retry on CPU. Model quality and performance have not been benchmarked.
+- Development macOS packages use ad-hoc signing; CI verifies the mounted DMG signature and produces SHA-256 checksums. Developer ID signing/notarization and production auto-installation remain disabled.
+
+## Verification and compatibility boundaries
+- Local regression: 10 Node + 8 Python tests (18 total). Download tests use controlled fixtures; no model weights are downloaded in the unit suite.
+- The native shell CI smoke test exercises Settings persistence, direct Studio generation's missing-model error and queue insertion with isolated temporary data. The local browser executable was unavailable; full visual and native audio QA is still required.
+- CI checks actual pinned VoxCPM2/Kokoro imports on Apple Silicon. Real Khmer, Chinese, multilingual and offline synthesis, MPS performance, Windows shared-library/runtime QA, and commercial dependency licensing/security review remain release gates.
+- The user previously verified imports for the pinned stack on Apple Silicon using Homebrew FFmpeg 7. That is not a full synthesis test. Do not rerun model downloads when only repairing runtime dependencies.
+- Intel macOS app packaging is supported; PyTorch 2.8 official macOS wheels do not provide Intel support. This candidate reports that limitation instead of attempting a broken installation. A separate validated Intel inference runtime is still required.
+- No production release is authorized by CI packaging alone. Native installers are explicitly development candidates.

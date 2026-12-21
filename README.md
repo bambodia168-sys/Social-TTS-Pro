@@ -6,13 +6,13 @@
 
 Social TTS Pro converts Khmer, English, Chinese, and mixed-language scripts into narration for news, education, videos, audiobooks, and character dialogue without paid speech APIs.
 
-**Status:** v0.1.0 — development candidate source on the development branch; real synthesis and native installers are not yet verified. See [implementation status](docs/IMPLEMENTATION_STATUS.md).
+**Status:** v0.1.1 — runtime and studio repair candidate; production multilingual synthesis and signing verification remain release gates. See [implementation status](docs/IMPLEMENTATION_STATUS.md).
 
 ## Product metadata
-- Version: 0.1.0 (development candidate)
+- Version: 0.1.1 (development candidate)
 - Author: Ton Samith
 - Website: https://tonsamith.com
-- Target: Windows and macOS (Apple Silicon and Intel)
+- Target: Windows x64 and macOS Apple Silicon; Intel macOS shell builds are provided for development, but the pinned Intel speech runtime is not supported yet
 - License: Proprietary application (proposed; see LICENSE for the application source). Third-party model/code licenses apply separately.
 
 ## Primary workflow
@@ -48,3 +48,7 @@ A build is not release-ready until native Windows and macOS build jobs, real Khm
 
 ## Development candidate
 See [implementation and test status](docs/IMPLEMENTATION_STATUS.md) for setup, completed source, limitations and outstanding release gates.
+
+
+### Runtime setup and repair (v0.1.1)
+Use **Models → Repair runtime** to reinstall compatible Python dependencies without removing model weights. On Apple Silicon the app detects existing Homebrew FFmpeg 7 shared libraries; otherwise use **Settings → Choose library folder**. Windows requires compatible FFmpeg 7 shared DLLs. Do not force-link an alternate Homebrew FFmpeg or remove existing models. Use **Check runtime** and then generate a short speech sample.
