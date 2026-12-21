@@ -12,6 +12,8 @@ function validate(d) {
   if(!VOICES.includes(voice)||!['Fast','Studio','Maximum'].includes(quality)||!['Locked','Flexible'].includes(consistency))throw Error('Invalid voice settings.');
   // Paths used by the worker for references are supplied only by the main process.
   const {voiceReference,voiceAnchor,...safe}=d;
+  if(safe.historyVoiceId!=null&&safe.historyVoiceId!==''&&(typeof safe.historyVoiceId!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(safe.historyVoiceId)))throw Error('Invalid history voice.');
+  if(d.engine!=='vox'||consistency!=='Locked'||!safe.historyVoiceId)delete safe.historyVoiceId;
   return {...safe,voice,quality,consistency,text:d.text.normalize('NFC')};
 }
 function atomicWrite(file,data) {

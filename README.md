@@ -6,10 +6,10 @@
 
 Social TTS Pro converts Khmer, English, Chinese, and mixed-language scripts into narration for news, education, videos, audiobooks, and character dialogue without paid speech APIs.
 
-**Status:** v0.1.2 — voice consistency and clarity candidate; production multilingual synthesis and signing verification remain release gates. See [implementation status](docs/IMPLEMENTATION_STATUS.md).
+**Status:** v0.1.3 — persistent voice history candidate; production multilingual synthesis and signing verification remain release gates. See [implementation status](docs/IMPLEMENTATION_STATUS.md).
 
 ## Product metadata
-- Version: 0.1.2 (development candidate)
+- Version: 0.1.3 (development candidate)
 - Author: Ton Samith
 - Website: https://tonsamith.com
 - Target: Windows x64 and macOS Apple Silicon; Intel macOS shell builds are provided for development, but the pinned Intel speech runtime is not supported yet
@@ -56,3 +56,7 @@ Use **Models → Repair runtime** to reinstall compatible Python dependencies wi
 
 ### Character voice consistency (v0.1.2)
 In Studio choose VoxCPM2, the character preset, **Locked**, and **Studio** quality (20 diffusion steps; Fast uses 10 and Maximum 28). Generate a short preview, listen, then **Save this voice** when the speaker is suitable. A local WAV reference is reused across later sentences and scripts with that preset, including language switches. Reset deletes only the selected saved voice. No recordings are uploaded. Each preset has its own slot; no exact identity, pronunciation, or gender/age guarantee is implied. The model can still make mistakes and Maximum is slower. Quality checks detect defective waveforms, not phonetic accuracy. Existing models and runtimes are reused.
+
+
+### Recording history (v0.1.3)
+Every successful new Studio generation and Queue synthesis is saved automatically in **History**. Search its recording name or script preview, replay the original WAV, rename it, inspect the original script and settings, restore it to Studio, or export WAV/MP3. With VoxCPM2 Locked mode, the usable reference sample is archived independently with each recording; **Use this voice** applies that reference to new text without replacing the text or overwriting a preset. Audio-only entries (including Kokoro and Flexible synthesis) still allow playback, settings restoration and export. A history entry can be deleted after confirmation; exported files and existing preset profiles are not deleted. History is local and uses disk space; recordings are not automatically purged. Earlier exported files are unchanged, but v0.1.2 and older did not persist a complete generation journal, so previous recordings are not reconstructed automatically. A failed history write leaves the completed preview available for explicit export.
