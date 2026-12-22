@@ -5,6 +5,7 @@ const {VOICES,ENGINES,PINS,DEFAULTS,findShared,workerEnvironment,findPython,clea
 const {SpeechSession}=require('./session.cjs');
 const {HistoryStore,isHistoryId}=require('./history.cjs');
 const {JobStore}=require('./jobs.cjs');
+const {VoiceLibrary}=require('./voices.cjs');
 const {resolveAudio,audioResponse,audioInfo,audioBuffer}=require('./audio.cjs');
 protocol.registerSchemesAsPrivileged([{scheme:'studio-audio',privileges:{standard:true,secure:true,supportFetchAPI:true,stream:true}}]);
 const smokeMode=process.argv.includes('--studio-smoke-test');
@@ -13,7 +14,7 @@ if(smokeMode){
  app.setPath('userData',tmp);
  process.on('exit',()=>{try{fs.rmSync(tmp,{recursive:true,force:true});}catch{}});
 }
-let win,root,history,jobs,tray=null,quitting=false,previewTemp=null,lastHistoryId=null,active=null,lastAudio=null,lastVoice=null,session=null,settings={...DEFAULTS};
+let win,root,history,jobs,voices,tray=null,quitting=false,previewTemp=null,lastHistoryId=null,active=null,lastAudio=null,lastVoice=null,session=null,settings={...DEFAULTS};
 if(!smokeMode&&!app.requestSingleInstanceLock()){app.quit();}
 app.on('second-instance',()=>{if(win&&!win.isDestroyed()){win.show();win.focus();}});
 app.on('activate',()=>{if(win&&!win.isDestroyed())win.show();});
@@ -24,7 +25,7 @@ function closeSession(){if(session){session.worker.close();session=null;}}
 function markHealth(e,value){healthy.set(e,value);failures.delete(e);}
 function markFailure(e,error){healthy.delete(e);computeStatus.delete(e);failures.set(e,concise(error));log(error);}
 function updateSettings(changes){closeSession();settings=cleanSettings(changes,settings);atomicWrite(path.join(root,'settings.json'),settings);return settings;}
-function pickRuntimeData(){let freeBytes=null;try{const st=fs.statfsSync(root);freeBytes=st.bavail*st.bsize;}catch{}return {root,models:modelRoot(),ffmpeg:findShared(settings),platform:process.platform,architecture:process.arch,version:app.getVersion(),freeBytes};}
+function pickRuntimeData(){let freeBytes=null;try{const st=fs.statfsSync(root);freeBytes=st.bavail*st.bsize;}catch{}return {root,models:modelRoot(),ffmpeg:findShared(settings),platform:process.platform,architecture:process.arch,version:app.getVersion(),cpuCount:os.availableParallelism(),freeBytes};}
 const worker=()=>path.join(app.isPackaged?process.resourcesPath:path.join(__dirname,'..'),'runtime','worker.py');
 const modelRoot=()=>path.join(root,'models');
 function voicePath(voice){
@@ -32,7 +33,7 @@ function voicePath(voice){
  return path.join(root,'voice-profiles',voice.toLowerCase().replaceAll(' ','-')+'.wav');
 }
 function previewUrl(){return lastHistoryId?'studio-audio://history/'+lastHistoryId+'.wav':'studio-audio://preview/audio.wav?t='+Date.now();}
-function ownedAudio(url){return resolveAudio(url,{preview:lastAudio,history,jobs});}
+function ownedAudio(url){return resolveAudio(url,{preview:lastAudio,history,jobs,voices});}
 function setPreview(file,voice,historyId=null,temp=null){
  const old=previewTemp;
  lastAudio=file;lastVoice=voice;lastHistoryId=historyId;previewTemp=temp;
@@ -111,7 +112,7 @@ function handle(name,fn){ipcMain.handle('studio:'+name,async(event,...args)=>{
  try{return {ok:true,value:await fn(...args)};}catch(e){log(e.message);return {ok:false,error:concise(e.message),detail:String(e.detail||e.message).slice(-10000)};}
 });}
 app.whenReady().then(()=>{
- root=app.getPath('userData');fs.mkdirSync(root,{recursive:true});history=new HistoryStore(root);jobs=new JobStore(root);settings=cleanSettings(read('settings.json',{}));const savedDir=read('settings.json',{}).ffmpegDir;if(typeof savedDir==='string'&&path.isAbsolute(savedDir))settings.ffmpegDir=savedDir;
+ root=app.getPath('userData');fs.mkdirSync(root,{recursive:true});history=new HistoryStore(root);jobs=new JobStore(root);voices=new VoiceLibrary(root);settings=cleanSettings(read('settings.json',{}));const savedDir=read('settings.json',{}).ffmpegDir;if(typeof savedDir==='string'&&path.isAbsolute(savedDir))settings.ffmpegDir=savedDir;
  nativeTheme.themeSource=settings.theme;
  protocol.handle('studio-audio',request=>audioResponse(request,ownedAudio(request.url)));
  handle('audioInfo',url=>{const file=ownedAudio(url);if(!file)throw Error('Recording unavailable.');return audioInfo(file);});
@@ -126,6 +127,15 @@ app.whenReady().then(()=>{
   setPreview(file,null,entry.id); // Restore the last recording, not its script or voice selection.
   return {url:previewUrl(),title:entry.title};
  });
+ handle('voiceLibraryList',()=>voices.list());
+ handle('voiceLibrarySave',(id,name)=>{if(active)throw Error('Wait for generation to finish.');return voices.save(history.get(id),history.reference(id),name);});
+ handle('voiceLibraryRename',(id,name)=>{if(active)throw Error('Wait for generation to finish.');return voices.rename(id,name);});
+ handle('voiceLibraryDelete',async id=>{
+  if(active)throw Error('Wait for generation to finish.');
+  const voice=voices.get(id),confirm=await dialog.showMessageBox(win,{type:'warning',buttons:['Keep voice','Delete voice'],defaultId:0,cancelId:0,message:'Delete '+voice.name+'?',detail:'This removes the library copy only. Existing recordings and conversions are unchanged. Drafts or queued scripts using this voice must select another.'});
+  if(confirm.response!==1||active)return false;voices.delete(id);return true;
+ });
+ handle('historySegment',(id,index)=>{const segment=history.segment(id,index);return {url:'studio-audio://history-segment/'+id+'/'+index+'.wav',duration:segment.duration,text:segment.text};});
  handle('historyList',()=>history.list());
  handle('historyGet',id=>history.get(id));
  handle('historyRename',(id,title)=>{if(active)throw Error('Wait for generation to finish.');return history.rename(id,title);});
@@ -227,8 +237,9 @@ app.whenReady().then(()=>{
   const device=['auto','cpu','cuda','mps'].includes(d.device)?d.device:'auto',locked=e==='vox'&&d.consistency==='Locked';
   let initialRef=null;
   if(!saved&&locked){
+   if(d.libraryVoiceId&&voices.get(d.libraryVoiceId).voice!==d.voice)throw Error('The selected library voice does not match the character preset.');
    if(d.historyVoiceId&&history.get(d.historyVoiceId).data.voice!==d.voice)throw Error('The selected history voice does not match the character preset.');
-   initialRef=d.historyVoiceId?history.reference(d.historyVoiceId):(fs.existsSync(voicePath(d.voice))?voicePath(d.voice):null);
+   initialRef=d.libraryVoiceId?voices.audio(d.libraryVoiceId):d.historyVoiceId?history.reference(d.historyVoiceId):(fs.existsSync(voicePath(d.voice))?voicePath(d.voice):null);
   }
   const record=saved||jobs.create(d,initialRef,source);
   const dir=jobs.dir(record.id),raw=path.join(dir,'raw.wav'),out=path.join(dir,'speech.wav'),anchor=path.join(dir,'voice-anchor.wav'),reference=record.hasReference?path.join(dir,'reference.wav'):null;
@@ -239,8 +250,9 @@ app.whenReady().then(()=>{
   try{
    if(!session||session.worker.dead||session.engine!==e){closeSession();session={engine:e,worker:new SpeechSession(python(e),['-u',worker(),'serve'],workerEnvironment(settings,true),log)};}
    job.session=session.worker;job.proc=session.worker.proc;
-   const result=await session.worker.request({...d,engine:e,models:modelRoot(),output:raw,device,fallback:settings.fallback,checkpointDir:path.join(dir,'checkpoints'),voiceReference:reference,voiceAnchor:locked&&!reference?anchor:null},event=>{
+   const result=await session.worker.request({...d,engine:e,models:modelRoot(),output:raw,device,fallback:settings.fallback,checkpointDir:path.join(dir,'checkpoints'),voiceReference:reference,voiceAnchor:locked&&!reference?anchor:null,replaceSegment:record.replaceSegment,seedVariant:record.seedVariant},event=>{
     if(event.health)markHealth(e,event.health);
+    if(event.modelLoadSeconds!=null)log('Model ready: '+event.modelLoadSeconds+'s · '+(event.warmModel?'warm':'cold')+' · CPU threads '+event.cpuThreads);
     if(event.deviceReason){computeStatus.set(e,{device:event.device,reason:event.deviceReason});log('Compute: '+event.deviceReason);}
     emit({...event,engine:e,jobId:record.id});
    });
@@ -253,7 +265,7 @@ app.whenReady().then(()=>{
    if(fs.statSync(out).size<=44)throw Error('Empty speech output.');
    const ref=locked?(reference||(result.voiceAnchor&&fs.existsSync(anchor)?anchor:null)):null;
    let entry;
-   try{entry=history.record(d,out,ref,{id:record.id,source:record.source,device:result.device||device,performance:{elapsedSeconds:Math.max(.001,(performance.now()-started)/1000),resumed:!!saved}});}catch(error){log('History save failed: '+error.message);}
+   try{entry=history.record(d,out,ref,{id:record.id,source:record.source,device:result.device||device,performance:{elapsedSeconds:Math.max(.001,(performance.now()-started)/1000),resumed:!!saved||!!record.revisionOf},checkpoints:path.join(dir,'checkpoints'),initialReference:record.hasReference,revisionOf:record.revisionOf,replacedSegment:record.replaceSegment});}catch(error){log('History save failed: '+error.message);}
    if(entry){
     const file=history.file(entry.id,'audio.wav'),savedRef=entry.hasReference?history.file(entry.id,'reference.wav'):null;
     setPreview(file,savedRef?{voice:d.voice,anchor:savedRef}:null,entry.id);
@@ -272,6 +284,13 @@ app.whenReady().then(()=>{
   }finally{job.session=null;}
  }
  handle('generate',d=>exclusive((call,job)=>generateSpeech(call,d,job).then(({file,...result})=>result)));
+ handle('regenerateSegment',(id,index,device)=>exclusive(async(call,job)=>{
+  if(!['auto','cpu','cuda','mps'].includes(device))throw Error('Invalid compute device.');
+  requireCompatiblePlatform();
+  if(!fs.existsSync(python('vox'))||!fs.existsSync(path.join(modelRoot(),'vox','.social-model.json')))throw Error('Install VoxCPM2 and runtime in Models first.');
+  const revision=jobs.createRevision(history,id,index,device);
+  return generateSpeech(call,null,job,'studio',revision.id).then(({file,...result})=>result);
+ }));
  handle('resumeJob',(id,device)=>exclusive((call,job)=>{
   try{const entry=history.get(id);if(entry.hasAudio){setPreview(history.audio(id),entry.hasReference?{voice:entry.data.voice,anchor:history.reference(id)}:null,id);return {historyId:id,url:previewUrl(),data:entry.data};}}catch{}
   if(device!==undefined)jobs.setDevice(id,device);
@@ -351,7 +370,10 @@ app.whenReady().then(()=>{
   for(let i=0;i<seconds;i++)b.copy(long,56+i*rate*2,44);
   fs.writeFileSync(longFixture,long);
   const fixtureData={...DEFAULTS,text:'History test Khmer: សួស្តី',engine:'vox',language:'mixed',voice:'Woman'};
-  history.record(fixtureData,longFixture,fixture);
+  const archived=path.join(root,'fixture-segments');fs.mkdirSync(archived);
+  atomicWrite(path.join(archived,'plan.json'),{signature:'smoke-fixture',total:2,sampleRate:rate,chunks:['History test Khmer: សួស្តី','Segment two']});
+  fs.copyFileSync(fixture,path.join(archived,'segment-000000.wav'));fs.copyFileSync(fixture,path.join(archived,'segment-000001.wav'));
+  history.record(fixtureData,longFixture,fixture,{checkpoints:archived});
   history.record({...fixtureData,text:'Queue history test'},fixture,null,{source:'queue'});
   const interrupted=jobs.create({...fixtureData,text:'Interrupted fixture'},fixture);
   const cp=path.join(jobs.dir(interrupted.id),'checkpoints');fs.mkdirSync(cp);atomicWrite(path.join(cp,'plan.json'),{total:3,sampleRate:rate});fs.copyFileSync(fixture,path.join(cp,'segment-000000.wav'));
@@ -404,6 +426,22 @@ app.whenReady().then(()=>{
       await wait(()=>Number.isFinite($('historyAudio').duration)&&$('historyAudio').duration>0);
       await wait(()=>!document.querySelector('[data-player=historyAudio] .player-play').disabled);
       await playback('historyAudio',74);
+      $('historySegments').open=true;
+      await wait(()=>$('historySegmentText').textContent.includes('History test Khmer'),'segment script');
+      await playback('historySegmentAudio',0,1);
+      $('historySegmentIndex').value='2';$('historySegmentIndex').dispatchEvent(new Event('change'));
+      await wait(()=>$('historySegmentText').textContent==='Segment two','second segment');
+      $('libraryVoiceName').value='News Anchor';$('saveLibraryVoice').click();
+      await wait(()=>$('historyMessage').textContent.includes('Saved News Anchor'),'save voice');
+      document.querySelector('[data-page="voices"]').click();
+      await wait(()=>$('voiceTitle').textContent==='News Anchor'&&!$('voiceDetail').hidden,'voice library');
+      await playback('voiceAudio',0,1);
+      $('voiceRenameInput').value='Khmer Anchor';$('voiceRename').click();
+      await wait(()=>$('voiceTitle').textContent==='Khmer Anchor','rename voice');
+      $('voiceUse').click();
+      await wait(()=>$('historyVoiceName').textContent.includes('Khmer Anchor')&&!$('studio').hidden,'reuse voice');
+      document.querySelector('[data-page="history"]').click();
+      await wait(()=>$('historyTitle').textContent==='Saved Khmer news'&&!$('historyDetail').hidden);
       $('historyRestore').click();
       await wait(()=>$('history').hidden&&$('text').value.includes('History test Khmer')&&!$('export').disabled);
       if($('historyVoiceSelected').hidden)throw Error('History voice restore failed');
@@ -419,9 +457,9 @@ app.whenReady().then(()=>{
       $('clearHistoryVoice').click();
       document.querySelector('.settings-nav').click();
       if($('settings').hidden)throw Error('Settings failed to open');
-      $('default-speed').value='1.2';$('saveSettings').click();
+      $('default-speed').value='1.2';$('cpuThreads').value='4';$('saveSettings').click();
       await wait(()=>$('settingsMessage').textContent.includes('Settings saved'));
-      const saved=await window.studio.settings();if(!saved.ok||saved.value.speed!==1.2)throw Error('Settings persistence failed');
+      const saved=await window.studio.settings();if(!saved.ok||saved.value.speed!==1.2||saved.value.cpuThreads!==4)throw Error('Settings persistence failed');
       document.querySelector('[data-page="studio"]').click();
       $('text').value='Test Khmer: សួស្តី';$('text').dispatchEvent(new Event('input'));
       $('generate').click();

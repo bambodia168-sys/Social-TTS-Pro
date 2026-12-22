@@ -58,3 +58,37 @@ test('new recording can retain measured elapsed time without modifying older ent
   assert.equal(store.get(old.id).performance,undefined);assert.deepEqual(store.get(next.id).performance,{elapsedSeconds:12.5,resumed:true});
  }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
+
+test('editable segment archive and revision copy keep originals, named voices independent of recording',()=>fixture((root,history,audio,ref)=>{
+ const {JobStore}=require('../app/jobs.cjs'),{VoiceLibrary}=require('../app/voices.cjs'),{atomicWrite}=require('../app/core.cjs'),{resolveAudio}=require('../app/audio.cjs');
+ const cp=path.join(root,'cp');fs.mkdirSync(cp);
+ atomicWrite(path.join(cp,'plan.json'),{signature:'test',total:2,sampleRate:48000,chunks:['First','Second']});
+ wav(path.join(cp,'segment-000000.wav'));wav(path.join(cp,'segment-000001.wav'));
+ const archived=history.record(base,audio,ref,{checkpoints:cp,initialReference:false});
+ assert.equal(archived.segmentCount,2);assert.equal(history.segment(archived.id,1).text,'Second');
+ const library=new VoiceLibrary(root),v=library.save(archived,history.reference(archived.id),'Khmer news voice');
+ assert.equal(library.list()[0].name,'Khmer news voice');assert.equal(library.rename(v.id,'Anchor 1').name,'Anchor 1');
+ const jobs=new JobStore(root),rev=jobs.createRevision(history,archived.id,1,'mps');
+ assert.equal(rev.replaceSegment,1);assert.equal(rev.revisionOf,archived.id);assert.equal(rev.hasReference,false);
+ assert.ok(fs.existsSync(path.join(jobs.dir(rev.id),'voice-anchor.wav')));
+ assert.equal(rev.data.device,'mps');
+ const old=fs.readFileSync(history.segment(archived.id,1).file);
+ wav(jobs.segment(rev.id,1).file,24000);
+ assert.deepEqual(fs.readFileSync(history.segment(archived.id,1).file),old);
+ const ctx={history,jobs,voices:library};
+ assert.equal(resolveAudio('studio-audio://history-segment/'+archived.id+'/1.wav',ctx),history.segment(archived.id,1).file);
+ assert.equal(resolveAudio('studio-audio://voice/'+v.id+'.wav',ctx),library.audio(v.id));
+ assert.equal(resolveAudio('studio-audio://voice/../../bad.wav',ctx),null);
+ assert.throws(()=>jobs.createRevision(history,archived.id,2,'cpu'));
+ history.delete(archived.id);assert.ok(fs.existsSync(library.audio(v.id)));assert.equal(jobs.segment(rev.id,1).duration,.5);
+ library.delete(v.id);assert.deepEqual(library.list(),[]);
+}));
+test('legacy audio stays available and corrupt archives are never published',()=>fixture((root,history,audio,ref)=>{
+ const legacy=history.record(base,audio,ref);assert.ok(legacy.hasAudio);assert.throws(()=>history.segmentPlan(legacy.id),/predates/);
+ const cp=path.join(root,'cp');fs.mkdirSync(cp);fs.writeFileSync(path.join(cp,'plan.json'),JSON.stringify({signature:'test',total:2,sampleRate:48000,chunks:['a','b']}));
+ wav(path.join(cp,'segment-000000.wav'));
+ assert.throws(()=>history.record(base,audio,ref,{checkpoints:cp}));
+ assert.equal(history.list().length,1);
+ assert.equal(validate({...base,pronunciation:'a => b',libraryVoiceId:legacy.id,historyVoiceId:legacy.id,replaceSegment:2,checkpointDir:'/bad'}).libraryVoiceId,legacy.id);
+ assert.equal(validate({...base,replaceSegment:2}).replaceSegment,undefined);
+}));

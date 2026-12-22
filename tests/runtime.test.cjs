@@ -54,3 +54,11 @@ test('Apple MPS operator fallback is configured before Python import and honors 
  assert.equal(original.PYTORCH_ENABLE_MPS_FALLBACK,'0');
  assert.equal(workerEnvironment({},true,{},'win32').PYTORCH_ENABLE_MPS_FALLBACK,undefined);
 });
+
+test('bounded CPU thread setting remains opt-in and reaches worker environment',()=>{
+ const {cleanSettings,workerEnvironment}=require('../app/runtime.cjs');
+ assert.equal(cleanSettings({}).cpuThreads,0);
+ assert.equal(cleanSettings({cpuThreads:8}).cpuThreads,8);
+ assert.equal(cleanSettings({cpuThreads:1000}).cpuThreads,0);
+ assert.equal(workerEnvironment({cpuThreads:8},true,{},'darwin').SOCIAL_TTS_CPU_THREADS,'8');
+});

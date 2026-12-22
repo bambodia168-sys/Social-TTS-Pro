@@ -14,7 +14,7 @@ function findShared(config={},env=process.env,platform=process.platform) {
  return dirs.find(dir=>libraries(dir,platform))||'';
 }
 function workerEnvironment(config={},offline=true,env=process.env,platform=process.platform){
- const result={...env,PYTHONUTF8:'1',PYTHONUNBUFFERED:'1',HF_HUB_DISABLE_XET:'1'};
+ const result={...env,PYTHONUTF8:'1',PYTHONUNBUFFERED:'1',HF_HUB_DISABLE_XET:'1',SOCIAL_TTS_CPU_THREADS:String(config.cpuThreads||0)};
  // Enable PyTorch's per-operator fallback before importing Torch. This may retain
  // GPU acceleration for supported operations instead of restarting the entire job.
  if(platform==='darwin')result.PYTORCH_ENABLE_MPS_FALLBACK=config.fallback===false?'0':'1';
@@ -36,12 +36,13 @@ function findPython(env=process.env,platform=process.platform){
  return {command:known.find(p=>fs.existsSync(p))||'python3.11',args:[]};
 }
 const VOICES=['Natural','Woman','Man','Child','Senior','Narrator','Lead Character','Supporting Character'];
-const DEFAULTS={engine:'vox',language:'auto',voice:'Natural',quality:'Studio',consistency:'Locked',style:'News Reader',emotion:'Neutral',tone:'Natural',speed:1,pause:.25,device:'auto',format:'wav',theme:'dark',background:true,fallback:true,keepWarm:true,ffmpegDir:''};
+const DEFAULTS={engine:'vox',language:'auto',voice:'Natural',quality:'Studio',consistency:'Locked',style:'News Reader',emotion:'Neutral',tone:'Natural',speed:1,pause:.25,device:'auto',format:'wav',theme:'dark',background:true,fallback:true,keepWarm:true,cpuThreads:0,ffmpegDir:''};
 function cleanSettings(value={},prev=DEFAULTS){
  const out={...DEFAULTS,...prev};
  const choices={engine:ENGINES,language:['auto','mixed','km','en','zh'],voice:VOICES,quality:['Fast','Studio','Maximum'],consistency:['Locked','Flexible'],style:['News Reader','Conversational','Professional','Educational','Storytelling','Documentary','Announcement'],emotion:['Neutral','Happy','Sad','Serious','Excited','Angry','Whispering'],tone:['Natural','High Pitch','Low Pitch'],device:['auto','cpu','cuda','mps'],format:['wav','mp3'],theme:['dark','light']};
  for(const [key,allowed] of Object.entries(choices))if(allowed.includes(value[key]))out[key]=value[key];
  for(const [key,min,max] of [['speed',.65,1.5],['pause',0,2]])if(Number.isFinite(value[key])&&value[key]>=min&&value[key]<=max)out[key]=value[key];
+ if(Number.isInteger(value.cpuThreads)&&value.cpuThreads>=0&&value.cpuThreads<=32)out.cpuThreads=value.cpuThreads;
  for(const k of ['fallback','keepWarm','background'])if(typeof value[k]==='boolean')out[k]=value[k];
  return out; // shared library path is assigned only via native folder selection
 }

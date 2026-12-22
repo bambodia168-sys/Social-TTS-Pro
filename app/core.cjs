@@ -11,9 +11,12 @@ function validate(d) {
   const voice=d.voice??'Natural',quality=d.quality??'Studio',consistency=d.consistency??'Locked';
   if(!VOICES.includes(voice)||!['Fast','Studio','Maximum'].includes(quality)||!['Locked','Flexible'].includes(consistency))throw Error('Invalid voice settings.');
   // Paths used by the worker for references are supplied only by the main process.
-  const {voiceReference,voiceAnchor,...safe}=d;
+  const safe=Object.fromEntries(['text','engine','language','voice','quality','consistency','style','emotion','tone','speed','pause','device','format','pronunciation','historyVoiceId','libraryVoiceId'].filter(k=>d[k]!==undefined).map(k=>[k,d[k]]));
+  if(safe.pronunciation!==undefined&&(typeof safe.pronunciation!=='string'||safe.pronunciation.length>6000))throw Error('Invalid pronunciation rules.');
   if(safe.historyVoiceId!=null&&safe.historyVoiceId!==''&&(typeof safe.historyVoiceId!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(safe.historyVoiceId)))throw Error('Invalid history voice.');
-  if(d.engine!=='vox'||consistency!=='Locked'||!safe.historyVoiceId)delete safe.historyVoiceId;
+  if(safe.libraryVoiceId!=null&&safe.libraryVoiceId!==''&&(typeof safe.libraryVoiceId!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(safe.libraryVoiceId)))throw Error('Invalid library voice.');
+  if(d.engine!=='vox'||consistency!=='Locked'||!safe.libraryVoiceId)delete safe.libraryVoiceId;
+  if(d.engine!=='vox'||consistency!=='Locked'||!safe.historyVoiceId||safe.libraryVoiceId)delete safe.historyVoiceId;
   return {...safe,voice,quality,consistency,text:d.text.normalize('NFC')};
 }
 function atomicWrite(file,data) {

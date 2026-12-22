@@ -6,19 +6,21 @@ const voices=['Natural','Woman','Man','Child','Senior','Narrator','Lead Characte
 const styles=['News Reader','Conversational','Professional','Educational','Storytelling','Documentary','Announcement'];
 const emotions=['Neutral','Happy','Sad','Serious','Excited','Angry','Whispering'];
 const tones=['Natural','High Pitch','Low Pitch'];
-const fields=['text','language','engine','voice','quality','consistency','style','emotion','tone','speed','pause','device','format'];
-const messages={history:'historyMessage',studio:'message',models:'modelMessage',queue:'queueMessage',settings:'settingsMessage'};
+const fields=['text','pronunciation','language','engine','voice','quality','consistency','style','emotion','tone','speed','pause','device','format'];
+const messages={voices:'voiceMessage',history:'historyMessage',studio:'message',models:'modelMessage',queue:'queueMessage',settings:'settingsMessage'};
 const tasks={studio:['studioTask','studioPhase','studioElapsed','progress','studioDetail'],models:['modelTask','modelPhase','modelElapsed','modelProgress','modelDetail'],queue:['queueTask','queuePhase','queueElapsed','queueProgress','queueDetail']};
 const errors={studio:'studioError',models:'modelError',queue:'queueError'};
 let profiles={saved:[],canSave:null};
 let pendingConversions=[],lastWorkerSignal=0,segmentRequest=0,lastVoxDevice='auto',segmentSelection=null;
+let voiceItems=[],voiceSelected=null,libraryVoiceId=null,historySegmentRequest=0;
 let historyItems=[],historySelected=null,historyEntry=null,historyVoiceId=null,historyLimit=30,historyFetch=0,historyDetailFetch=0;
 let active=null,currentPage='studio',ready=[],audioReady=false,saveTimer,settings={},info={},queueWrites=Promise.resolve();
 const queue=[];
-for(const id of ['audio','historyAudio','segmentAudio'])$(id).addEventListener('play',()=>{for(const other of ['audio','historyAudio','segmentAudio'])if(other!==id)window.studioPlayer.pause(other);});
+const audioPlayers=['audio','historyAudio','segmentAudio','voiceAudio','historySegmentAudio'];
+for(const id of audioPlayers)$(id).addEventListener('play',()=>{for(const other of audioPlayers)if(other!==id)window.studioPlayer.pause(other);});
 const busy=()=>Boolean(active);
 function options(id,list){const old=$(id).value;$(id).replaceChildren(...list.map(v=>new Option(v,v)));if(list.includes(old))$(id).value=old;}
-function data(){const value=Object.fromEntries(fields.map(id=>[id,['speed','pause'].includes(id)?Number($(id).value):$(id).value]));if(value.engine==='kokoro')value.device='cpu';if(historyVoiceId&&value.engine==='vox'&&value.consistency==='Locked')value.historyVoiceId=historyVoiceId;return value;}
+function data(){const value=Object.fromEntries(fields.map(id=>[id,['speed','pause'].includes(id)?Number($(id).value):$(id).value]));if(value.engine==='kokoro')value.device='cpu';if(value.engine==='vox'&&value.consistency==='Locked'){if(libraryVoiceId)value.libraryVoiceId=libraryVoiceId;else if(historyVoiceId)value.historyVoiceId=historyVoiceId;}return value;}
 function msg(page,message){$(messages[page]).textContent=message;}
 function modelState(m){return !m?.model?'Model required':!m.runtime?'Runtime missing':m.error?'Runtime needs attention':m.health?'Runtime checked · weights present':'Weights present · runtime not checked';}
 function update(){
@@ -27,14 +29,14 @@ function update(){
  const locked=vox&&$('consistency').value==='Locked',role=$('voice').value,saved=profiles.saved.includes(role);
  $('voiceProfileControls').hidden=!vox;
  $('consistency').disabled=busy()||!vox;$('quality').disabled=busy()||!vox;
- $('historyVoiceSelected').hidden=!locked||!historyVoiceId;
- $('historyVoiceName').textContent=historyVoiceId?'History · '+(historyItems.find(e=>e.id===historyVoiceId)?.title||'Selected reference'):'';
+ $('historyVoiceSelected').hidden=!locked||!(historyVoiceId||libraryVoiceId);
+ $('historyVoiceName').textContent=libraryVoiceId?'Library · '+(voiceItems.find(e=>e.id===libraryVoiceId)?.name||'Unavailable reference'):historyVoiceId?'History · '+(historyItems.find(e=>e.id===historyVoiceId)?.title||'Selected reference'):'';
  $('clearHistoryVoice').disabled=busy();
- $('voiceProfileStatus').textContent=locked&&historyVoiceId?'Reusing the selected recording’s saved voice reference.':!locked?'Voice identity may change between sentences.':saved?'Saved profile · reused for every script with this voice.':'First suitable sentence becomes the voice reference. Preview, then save this voice to reuse it.';
+ $('voiceProfileStatus').textContent=locked&&(historyVoiceId||libraryVoiceId)?'Reusing the selected reference. Clear it to return to the preset.':!locked?'Voice identity may change between sentences.':saved?'Saved profile · reused for every script with this voice.':'First suitable sentence becomes the voice reference. Preview, then save this voice to reuse it.';
  $('saveVoice').disabled=busy()||!locked||saved||profiles.canSave!==role;
  $('resetVoice').disabled=busy()||!vox||!saved;
  $('style').disabled=busy()||!vox;$('emotion').disabled=busy()||!vox;$('tone').disabled=busy()||!vox;$('device').disabled=busy()||!vox;
- for(const id of ['text','language','engine','voice','speed','pause','format','import','save'])$(id).disabled=busy();
+ for(const id of ['text','pronunciation','language','engine','voice','speed','pause','format','import','save'])$(id).disabled=busy();
  $('capability').textContent=vox?'Studio quality keeps 20 synthesis steps. Voice locking reduces drift but does not guarantee pronunciation or identity.':'English-only; advanced delivery controls are unavailable.';
  if(vox&&$('device').value==='cpu')$('capability').textContent+=' CPU can be slow; select Auto to try hardware acceleration.';
  const installed=ready.find(m=>m.engine===$('engine').value);$('modelStatus').textContent=modelState(installed)+(installed?.error?' · '+installed.error:'');
@@ -51,21 +53,28 @@ function update(){
  $('export').disabled=busy()||!audioReady;$('addQueue').disabled=busy()||!$('text').value.trim()||queue.length>=100;
  $('runQueue').disabled=busy()||!queue.some(q=>q.state!=='Exported');$('clearQueue').disabled=busy()||!queue.length;
  for(const id of ['cancel','modelCancel','queueCancel','backgroundCancel'])$(id).disabled=!busy();
- for(const id of ['applyDefaults','saveSettings','chooseFfmpeg'])$(id).disabled=busy();
+ for(const id of ['applyDefaults','saveSettings','chooseFfmpeg','cpuThreads'])$(id).disabled=busy();
  document.querySelectorAll('.model-action').forEach(b=>b.disabled=busy()||b.dataset.enabled!=='yes');
  for(const id of ['historyReuse','historyRestore','historyName','historyRename','historyFormat','historyExport','historyDelete'])$(id).disabled=busy()||!historyEntry||((id==='historyReuse')&&!historyEntry.hasReference)||((id==='historyExport'||id==='historyRestore')&&!historyEntry.hasAudio);
  document.querySelectorAll('.recovery-actions button,.recovery-actions select').forEach(b=>b.disabled=busy()||b.dataset.unavailable==='yes');
+ $('saveLibraryVoice').disabled=busy()||!historyEntry?.hasReference;
+ $('libraryVoiceName').disabled=busy();
+ $('repairSegment').disabled=busy()||!historyEntry?.segmentCount||historyEntry.data.engine!=='vox'||(historyEntry.data.consistency==='Locked'&&!historyEntry.hasReference)||!Number.isInteger(Number($('historySegmentIndex').value))||Number($('historySegmentIndex').value)<1||Number($('historySegmentIndex').value)>historyEntry.segmentCount;
+ $('historySegmentIndex').disabled=busy();$('repairDevice').disabled=busy();
+ const selectedVoice=voiceItems.find(v=>v.id===voiceSelected);
+ for(const id of ['voiceUse','voiceRename','voiceRemove','voiceRenameInput'])$(id).disabled=busy()||!selectedVoice||(id==='voiceUse'&&!selectedVoice.available);
  $('backgroundTask').hidden=!active||currentPage===active.page;
 }
 async function invoke(name,...args){const r=await api[name](...args);if(!r.ok){const e=Error(r.error||'Operation failed');e.detail=r.detail;throw e;}return r.value;}
 function showError(page,e){msg(page,e.message);if(errors[page]){const el=$(errors[page]);el.hidden=false;el.open=false;el.querySelector('pre').textContent=e.detail||e.message;}}
 function clearError(page){if(errors[page]){$(errors[page]).hidden=true;$(errors[page]).querySelector('pre').textContent='';}}
 function page(name){
- if(name!=='history')window.studioPlayer.pause('historyAudio');
+ if(name!=='history'){window.studioPlayer.pause('historyAudio');window.studioPlayer.pause('historySegmentAudio');}
+ if(name!=='voices')window.studioPlayer.pause('voiceAudio');
  if(name!=='studio'){window.studioPlayer.pause('audio');window.studioPlayer.pause('segmentAudio');}
  currentPage=name;document.querySelectorAll('.page').forEach(e=>e.hidden=e.id!==name);document.querySelectorAll('.nav').forEach(e=>e.classList.toggle('active',e.dataset.page===name));
- const headings={history:['History','Find, replay and reuse your generated voices.'],studio:['Text to speech','Write, direct and produce natural narration.'],queue:['Batch queue','Generate and recover multiple scripts.'],models:['Model manager','Install, repair and verify local speech engines.'],settings:['Settings','Configure your local voice studio.']};
- $('heading').textContent=headings[name][0];$('subheading').textContent=headings[name][1];document.querySelector('.header-actions').hidden=name!=='studio';update();if(name==='history')refreshHistory().catch(e=>showError('history',e));
+ const headings={voices:['Voice library','Name, preview and reuse saved character voices.'],history:['History','Find, replay and reuse your generated voices.'],studio:['Text to speech','Write, direct and produce natural narration.'],queue:['Batch queue','Generate and recover multiple scripts.'],models:['Model manager','Install, repair and verify local speech engines.'],settings:['Settings','Configure your local voice studio.']};
+ $('heading').textContent=headings[name][0];$('subheading').textContent=headings[name][1];document.querySelector('.header-actions').hidden=name!=='studio';update();if(name==='history')refreshHistory().catch(e=>showError('history',e));if(name==='voices')refreshVoices().catch(e=>showError('voices',e));
 }
 document.querySelectorAll('.nav').forEach(n=>n.onclick=()=>page(n.dataset.page));
 $('backgroundView').onclick=()=>{if(active)page(active.page);};
@@ -74,7 +83,7 @@ function begin(page,type,message,engine){
  if(active)return false;
  active={page,type,start:Date.now(),engine,message};lastWorkerSignal=Date.now();if(page==='studio'){
   closeSegment();$('checkpointCount').textContent=type==='generate'?'Preparing conversion':'Checking runtime';$('workerStatus').textContent='Starting worker';
-  $('deviceReason').hidden=true;$('deviceReason').textContent='';
+  $('deviceReason').hidden=true;$('deviceReason').textContent='';$('modelLoadMetric').hidden=true;
   for(const id of ['savedDuration','renderRate','lastSegmentTime','renderEta'])$(id).textContent='—';
   $('listenSegment').disabled=true;$('segmentAvailability').textContent='Preview a completed segment before the full render finishes.';
   $('studioTask').classList.toggle('is-render',type==='generate');$('studioTask').classList.remove('rendering-active');
@@ -98,6 +107,7 @@ function updateProgress(e){
   if(e.device)active.device=e.device;
   if(e.deviceReason){$('deviceReason').hidden=false;$('deviceReason').textContent=e.deviceReason;const m=ready.find(m=>m.engine===e.engine);if(m)m.compute={device:e.device,reason:e.deviceReason};}
   $('studioTask').classList.toggle('rendering-active',e.stage==='synthesis'&&Number.isInteger(e.completed)&&e.completed<e.sentences);
+  if(Number.isFinite(e.modelLoadSeconds)){ $('modelLoadMetric').hidden=false;$('modelLoadMetric').textContent='Model '+(e.warmModel?'reused':'loaded')+' in '+e.modelLoadSeconds.toFixed(2)+' s'+(e.cpuThreads?' · '+e.cpuThreads+' CPU threads':''); }
   if(Number.isFinite(e.audioSeconds))$('savedDuration').textContent=time(e.audioSeconds);
   if(Number.isFinite(e.renderRate))$('renderRate').textContent=e.renderRate.toFixed(3)+'× realtime';
   if(Number.isFinite(e.segmentSeconds))$('lastSegmentTime').textContent=time(e.segmentSeconds);
@@ -149,7 +159,7 @@ for(const id of fields)$(id).addEventListener('input',()=>{if(id==='engine'){
  if($('engine').value==='kokoro')lastVoxDevice=$('device').value;
  else $('device').value=lastVoxDevice;
  }if(id==='device')lastVoxDevice=$('device').value;
- if(['voice','engine','consistency'].includes(id))historyVoiceId=null;update();clearTimeout(saveTimer);saveTimer=setTimeout(()=>save().catch(e=>showError('studio',e)),500);});
+ if(['voice','engine','consistency'].includes(id)){historyVoiceId=null;libraryVoiceId=null;}update();clearTimeout(saveTimer);saveTimer=setTimeout(()=>save().catch(e=>showError('studio',e)),500);});
 $('save').onclick=()=>save().then(()=>msg('studio','Draft saved locally.')).catch(e=>showError('studio',e));
 $('import').onclick=async()=>{try{const t=await invoke('import');if(t!==null){$('text').value=t;update();await save();}}catch(e){showError('studio',e);}};
 $('checkDevice').onclick=async()=>{
@@ -212,7 +222,7 @@ function durationText(seconds){const n=Math.round(seconds);return (n>=3600?Math.
 function historyUrl(id){return 'studio-audio://history/'+id+'.wav';}
 function renderHistoryList(){
  $('historyCount').textContent=historyItems.length.toLocaleString()+' recording'+(historyItems.length===1?'':'s');
- $('historyStorage').textContent=bytes(historyItems.reduce((tot,e)=>tot+(e.hasAudio?e.bytes:0),0))+' audio · Saved on this device';
+ $('historyStorage').textContent=bytes(historyItems.reduce((tot,e)=>tot+(e.hasAudio?e.bytes:0),0))+' audio · '+bytes(historyItems.reduce((tot,e)=>tot+(e.segmentBytes||0),0))+' editable segments · Local';
  $('historyEmpty').hidden=historyItems.length!==0;$('historyWorkspace').hidden=!historyItems.length;
  const query=$('historySearch').value.trim().toLocaleLowerCase(),engine=$('historyEngine').value;
  const filtered=historyItems.filter(e=>(engine==='all'||e.engine===engine)&&[e.title,e.script,e.voice,e.style,e.language].some(v=>String(v||'').toLocaleLowerCase().includes(query)));
@@ -229,12 +239,12 @@ function renderHistoryList(){
  }
 }
 function clearHistoryDetail(){
- historySelected=null;historyEntry=null;historyDetailFetch++;window.studioPlayer.clear('historyAudio');$('historyDetail').hidden=true;
+ historySelected=null;historyEntry=null;historyDetailFetch++;historySegmentRequest++;window.studioPlayer.clear('historyAudio');window.studioPlayer.clear('historySegmentAudio');$('historyDetail').hidden=true;
 }
 async function refreshHistory(){
  const token=++historyFetch,items=await invoke('historyList');if(token!==historyFetch)return;
  historyItems=items;
- if(historyVoiceId&&!historyItems.some(e=>e.id===historyVoiceId&&e.hasReference)){historyVoiceId=null;msg('studio','The selected history voice was unavailable. Using the selected preset.');await save();}
+ if(historyVoiceId&&!historyItems.some(e=>e.id===historyVoiceId&&e.hasReference))msg('studio','Selected history voice unavailable. Clear it or select another voice before generating.');
  if(historySelected&&!historyItems.some(e=>e.id===historySelected))clearHistoryDetail();
  renderHistoryList();update();
  if(currentPage==='history'&&!historySelected&&historyItems.length)await selectHistory(historyItems[0].id);
@@ -245,6 +255,17 @@ async function selectHistory(id){
  $('historyDetail').hidden=false;$('historyTitle').textContent=entry.title;$('historyMeta').textContent=formatDate(entry.createdAt)+' · '+durationText(entry.duration)+' · '+bytes(entry.bytes);
  $('historyReference').textContent=entry.hasReference?'Reusable voice':'Audio only';$('historyReference').dataset.ready=String(entry.hasReference);
  $('historyReferenceNote').textContent=entry.hasReference?'Reuse the original reference with new text, or restore the entire script and settings.':'This recording has no separate VoxCPM2 voice reference. You can replay it and restore its settings.';
+ $('saveLibraryPanel').hidden=!entry.hasReference;
+ if(changed){
+  $('libraryVoiceName').value=entry.title.slice(0,100);
+  $('historySegments').open=false;window.studioPlayer.clear('historySegmentAudio');historySegmentRequest++;
+  $('historySegmentIndex').value='1';$('historySegmentIndex').max=String(entry.segmentCount||1);
+  $('repairDevice').value=['cpu','mps','cuda','auto'].includes(entry.data.device)?entry.data.device:'auto';
+ }
+ $('historySegments').hidden=!entry.segmentCount;$('legacySegmentNote').hidden=!!entry.segmentCount;
+ $('repairNote').textContent=entry.data.engine!=='vox'?'Kokoro segments can be reviewed; regeneration is available for VoxCPM2.':entry.data.consistency==='Locked'&&!entry.hasReference?'The original locked reference is unavailable.':'Creates a separate revised recording. All other segments remain unchanged; the whole output is re-mastered.';
+ if(entry.segmentCount)$('historyMeta').textContent+=' · '+entry.segmentCount+' segments';
+ if(entry.revisionOf)$('historyMeta').textContent+=' · Repaired segment '+(entry.replacedSegment+1);
  $('historyName').value=entry.title;$('historyScript').textContent=entry.data.text;
  $('historyAudioMissing').hidden=entry.hasAudio;$('historyAudio').closest('.premium-player').hidden=!entry.hasAudio;
  if(changed){if(entry.hasAudio)window.studioPlayer.set('historyAudio',historyUrl(id));else window.studioPlayer.clear('historyAudio');}
@@ -259,11 +280,11 @@ $('historySearch').oninput=$('historyEngine').onchange=()=>{historyLimit=30;rend
 $('historyMore').onclick=()=>{historyLimit+=30;renderHistoryList();};
 $('historyRefresh').onclick=()=>refreshHistory().catch(e=>showError('history',e));
 $('historyGoStudio').onclick=()=>page('studio');
-$('clearHistoryVoice').onclick=async()=>{historyVoiceId=null;update();await save().catch(e=>showError('studio',e));};
+$('clearHistoryVoice').onclick=async()=>{historyVoiceId=null;libraryVoiceId=null;update();await save().catch(e=>showError('studio',e));};
 $('historyReuse').onclick=async()=>{
  if(busy()||!historyEntry?.hasReference)return;
  const entry=historyEntry;
- $('engine').value='vox';$('consistency').value='Locked';update();$('voice').value=entry.data.voice;historyVoiceId=entry.id;
+ $('engine').value='vox';$('consistency').value='Locked';update();$('voice').value=entry.data.voice;libraryVoiceId=null;historyVoiceId=entry.id;
  page('studio');msg('studio','Using the saved voice from '+entry.title+'. Your current script is unchanged.');await save().catch(e=>showError('studio',e));
 };
 $('historyRestore').onclick=async()=>{
@@ -283,6 +304,55 @@ $('historyDelete').onclick=async()=>{
  try{const result=await invoke('historyDelete',id);if(!result.deleted)return;if(result.clearedPreview){window.studioPlayer.clear('audio');audioReady=false;}if(historySelected===id)clearHistoryDetail();await refreshHistory();profiles=await invoke('voiceProfiles');update();msg('history','Recording deleted.');}catch(e){showError('history',e);}
 };
 
+async function loadHistorySegment(){
+ const entry=historyEntry;if(!entry?.segmentCount)return;
+ const index=Number($('historySegmentIndex').value)-1,token=++historySegmentRequest;
+ window.studioPlayer.clear('historySegmentAudio');$('historySegmentText').textContent='';
+ if(!Number.isInteger(index)||index<0||index>=entry.segmentCount){update();return;}
+ try{const result=await invoke('historySegment',entry.id,index);if(token!==historySegmentRequest||entry.id!==historySelected)return;$('historySegmentText').textContent=result.text;window.studioPlayer.set('historySegmentAudio',result.url);}
+ catch(e){if(token===historySegmentRequest)showError('history',e);}update();
+}
+$('historySegmentIndex').oninput=update;$('historySegmentIndex').onchange=loadHistorySegment;
+$('historySegments').ontoggle=()=>{if($('historySegments').open)loadHistorySegment();else window.studioPlayer.pause('historySegmentAudio');};
+$('repairSegment').onclick=async()=>{
+ const entry=historyEntry,index=Number($('historySegmentIndex').value)-1,device=$('repairDevice').value;
+ if(busy()||!entry||!Number.isInteger(index)||index<0||index>=entry.segmentCount)return;
+ if(!window.confirm('Regenerate segment '+(index+1)+' and create a separate revised recording? Your original audio and editor script will remain unchanged.'))return;
+ if(!begin('studio','generate','Creating a separate segment revision…','vox'))return;
+ page('studio');
+ try{const result=await invoke('regenerateSegment',entry.id,index,device);window.studioPlayer.set('audio',result.url);audioReady=true;finish(result.warning||'Segment repaired. A separate revision has been saved to History.');await refreshHistory();if(result.historyId){page('history');await selectHistory(result.historyId);msg('history','Revised recording saved; original recording preserved.');}}
+ catch(e){showError('studio',e);finish();}
+ await refreshRecovery().catch(e=>showError('studio',e));await refresh().catch(e=>showError('studio',e));
+};
+$('saveLibraryVoice').onclick=async()=>{
+ if(busy()||!historyEntry?.hasReference)return;
+ try{const v=await invoke('voiceLibrarySave',historyEntry.id,$('libraryVoiceName').value);await refreshVoices();msg('history','Saved '+v.name+' to Voices.');}catch(e){showError('history',e);}
+};
+function renderVoices(){
+ $('voiceCount').textContent=voiceItems.length+' voice'+(voiceItems.length===1?'':'s');
+ $('voiceEmpty').hidden=voiceItems.length!==0;$('voiceWorkspace').hidden=!voiceItems.length;$('voiceList').replaceChildren();
+ const term=$('voiceSearch').value.trim().toLocaleLowerCase();
+ const matches=voiceItems.filter(v=>[v.name,v.voice,v.style,historyLanguage[v.language]].some(x=>String(x||'').toLocaleLowerCase().includes(term)));
+ for(const v of matches){const button=document.createElement('button'),name=document.createElement('strong'),meta=document.createElement('small');button.type='button';button.className='history-item';button.setAttribute('aria-pressed',String(v.id===voiceSelected));name.textContent=v.name;meta.textContent=v.voice+' · '+(historyLanguage[v.language]||v.language)+' · '+durationText(v.duration);button.append(name,meta);button.onclick=()=>selectVoice(v.id);$('voiceList').append(button);}
+ if(!matches.length&&voiceItems.length){const p=document.createElement('p');p.className='muted';p.textContent='No matching voices.';$('voiceList').append(p);}
+}
+function selectVoice(id){
+ const v=voiceItems.find(x=>x.id===id);if(!v)return;
+ const changed=voiceSelected!==id;voiceSelected=id;$('voiceDetail').hidden=false;$('voiceTitle').textContent=v.name;$('voiceMeta').textContent=v.voice+' · '+(historyLanguage[v.language]||v.language)+' · '+v.style+' · '+(v.available?'Saved reference':'Missing sample');$('voiceRenameInput').value=v.name;
+ if(changed||(!v.available&&$('voiceAudio').src)){if(v.available)window.studioPlayer.set('voiceAudio','studio-audio://voice/'+v.id+'.wav');else window.studioPlayer.clear('voiceAudio');}
+ renderVoices();update();
+}
+async function refreshVoices(){
+ voiceItems=await invoke('voiceLibraryList');
+ if(voiceSelected&&!voiceItems.some(v=>v.id===voiceSelected)){voiceSelected=null;window.studioPlayer.clear('voiceAudio');$('voiceDetail').hidden=true;}
+ if(currentPage==='voices'&&voiceItems.length)selectVoice(voiceSelected||voiceItems[0].id);else renderVoices();
+ update();
+}
+$('voiceSearch').oninput=renderVoices;
+$('voiceGoHistory').onclick=()=>page('history');
+$('voiceUse').onclick=async()=>{const v=voiceItems.find(x=>x.id===voiceSelected);if(busy()||!v?.available)return;$('engine').value='vox';$('consistency').value='Locked';update();$('voice').value=v.voice;historyVoiceId=null;libraryVoiceId=v.id;page('studio');msg('studio','Using '+v.name+'. Your current script is unchanged.');await save().catch(e=>showError('studio',e));};
+$('voiceRename').onclick=async()=>{if(busy()||!voiceSelected)return;try{await invoke('voiceLibraryRename',voiceSelected,$('voiceRenameInput').value);await refreshVoices();msg('voices','Voice name saved.');}catch(e){showError('voices',e);}};
+$('voiceRemove').onclick=async()=>{if(busy()||!voiceSelected)return;try{if(await invoke('voiceLibraryDelete',voiceSelected)){await refreshVoices();msg('voices','Voice removed. Existing recordings are unchanged.');}}catch(e){showError('voices',e);}};
 function applyTheme(theme){document.documentElement.dataset.theme=theme;$('themeLabel').textContent=theme==='light'?'Dark mode':'Light mode';$('themeToggle').setAttribute('aria-label',theme==='light'?'Switch to dark mode':'Switch to light mode');$('themeToggle').setAttribute('aria-pressed',String(theme==='light'));}
 $('themeToggle').onclick=async()=>{try{const theme=await invoke('setTheme',document.documentElement.dataset.theme==='light'?'dark':'light');settings.theme=theme;applyTheme(theme);}catch(e){showError(currentPage,e);}};
 async function refreshRecovery(){pendingConversions=await invoke('pendingJobs');renderRecovery();}
@@ -290,7 +360,7 @@ function renderRecovery(){
  $('recoveryPanel').hidden=pendingConversions.length===0||busy();$('recoveryList').replaceChildren();
  for(const job of pendingConversions){
   const row=document.createElement('div'),details=document.createElement('div'),title=document.createElement('strong'),meta=document.createElement('p'),actions=document.createElement('div'),resume=document.createElement('button'),discard=document.createElement('button'),compute=document.createElement('select'),listen=document.createElement('button');
-  row.className='recovery-row';details.className='recovery-text';title.textContent=job.text;meta.textContent=(job.total?job.completed+' / '+job.total+' segments saved':'No completed segments yet')+' · '+engineName(job.engine)+' · '+job.voice+' · '+job.quality+(job.audioSeconds?' · '+time(job.audioSeconds)+' audio':'');
+  row.className='recovery-row';details.className='recovery-text';title.textContent=job.revisionOf?'Segment '+(job.replaceSegment+1)+' repair · '+job.text:job.text;meta.textContent=(job.total?job.completed+' / '+job.total+' segments saved':'No completed segments yet')+' · '+engineName(job.engine)+' · '+job.voice+' · '+job.quality+(job.audioSeconds?' · '+time(job.audioSeconds)+' audio':'');
   if(job.error)meta.textContent+=' · '+String(job.error).slice(0,140);
   actions.className='recovery-actions';resume.type=discard.type='button';resume.textContent='Resume';resume.className='primary';discard.textContent='Discard';resume.disabled=discard.disabled=busy();
   compute.setAttribute('aria-label','Resume using compute device');
@@ -320,13 +390,13 @@ function createDefaults(){
   control.id='default-'+key;wrapper.append(control);$('defaultFields').append(wrapper);
  }
 }
-function displaySettings(){for(const key of Object.keys(defaultIds))if(settings[key]!==undefined)$('default-'+key).value=settings[key];$('defaultFallback').checked=settings.fallback!==false;$('defaultKeepWarm').checked=settings.keepWarm!==false;$('defaultBackground').checked=settings.background!==false;applyTheme(settings.theme||'dark');}
-function getSettings(){const out={};for(const key of Object.keys(defaultIds))out[key]=['speed','pause'].includes(key)?Number($('default-'+key).value):$('default-'+key).value;out.fallback=$('defaultFallback').checked;out.keepWarm=$('defaultKeepWarm').checked;out.background=$('defaultBackground').checked;return out;}
-function applySettings(value){if(value.engine==='vox'&&value.device)lastVoxDevice=value.device;historyVoiceId=value.historyVoiceId||null;for(const id of ['engine','language','quality','consistency','speed','pause','device','format'])if(value[id]!==undefined)$(id).value=value[id];update();for(const id of ['voice','style','emotion','tone'])if(value[id]!==undefined&&Array.from($(id).options).some(o=>o.value===value[id]))$(id).value=value[id];update();}
-async function readInfo(){info=await invoke('info');$('dataPath').textContent=info.root;$('modelsPath').textContent=info.models;$('diskFree').textContent=info.freeBytes!=null?bytes(info.freeBytes)+' available':'Available disk space unknown';$('ffmpegPath').textContent=info.ffmpeg||'Not detected · choose a folder';$('hardwareInfo').textContent=info.platform+' · '+info.architecture;$('appVersion').textContent='v'+info.version;}
+function displaySettings(){for(const key of Object.keys(defaultIds))if(settings[key]!==undefined)$('default-'+key).value=settings[key];$('defaultFallback').checked=settings.fallback!==false;$('defaultKeepWarm').checked=settings.keepWarm!==false;$('defaultBackground').checked=settings.background!==false;$('cpuThreads').value=String(settings.cpuThreads||0);applyTheme(settings.theme||'dark');}
+function getSettings(){const out={};for(const key of Object.keys(defaultIds))out[key]=['speed','pause'].includes(key)?Number($('default-'+key).value):$('default-'+key).value;out.fallback=$('defaultFallback').checked;out.keepWarm=$('defaultKeepWarm').checked;out.background=$('defaultBackground').checked;out.cpuThreads=Number($('cpuThreads').value);return out;}
+function applySettings(value){if(value.engine==='vox'&&value.device)lastVoxDevice=value.device;historyVoiceId=value.historyVoiceId||null;libraryVoiceId=value.libraryVoiceId||null;$('pronunciation').value=value.pronunciation||'';for(const id of ['engine','language','quality','consistency','speed','pause','device','format'])if(value[id]!==undefined)$(id).value=value[id];update();for(const id of ['voice','style','emotion','tone'])if(value[id]!==undefined&&Array.from($(id).options).some(o=>o.value===value[id]))$(id).value=value[id];update();}
+async function readInfo(){info=await invoke('info');$('dataPath').textContent=info.root;$('modelsPath').textContent=info.models;$('diskFree').textContent=info.freeBytes!=null?bytes(info.freeBytes)+' available':'Available disk space unknown';$('ffmpegPath').textContent=info.ffmpeg||'Not detected · choose a folder';$('hardwareInfo').textContent=info.platform+' · '+info.architecture+' · '+info.cpuCount+' available CPU threads';$('appVersion').textContent='v'+info.version;document.querySelector('.sidebar-status small').textContent='v'+info.version+' · Ton Samith';}
 $('saveSettings').onclick=async()=>{try{settings=await invoke('saveSettings',getSettings());displaySettings();msg('settings','Settings saved.');}catch(e){showError('settings',e);}};
 $('applyDefaults').onclick=async()=>{try{settings=await invoke('saveSettings',getSettings());displaySettings();applySettings(settings);await save();page('studio');msg('studio','Studio defaults applied.');}catch(e){showError('settings',e);}};
 $('chooseFfmpeg').onclick=async()=>{try{await invoke('chooseFfmpeg');await readInfo();await refresh();msg('settings','FFmpeg location checked. Use Check runtime in Models.');}catch(e){showError('settings',e);}};
 $('openStorage').onclick=()=>invoke('openData').then(result=>{if(result)throw Error(result);}).catch(e=>showError('settings',e));
 $('viewLogs').onclick=()=>invoke('logs').then(log=>$('technicalLog').textContent=log||'No logs yet.').catch(e=>showError('settings',e));
-(async()=>{update();createDefaults();try{settings=await invoke('settings');displaySettings();applySettings(settings);const saved=await invoke('load');if(saved){if(typeof saved.text==='string')$('text').value=saved.text;applySettings(saved);}queue.push(...(await invoke('loadQueue')).filter(q=>q&&q.data).slice(0,100).map(q=>({...q,state:q.state==='Generating'?'Interrupted':q.state})));renderQueue();await refresh();await readInfo();await refreshHistory();await refreshRecovery();const last=await invoke('latestPreview');if(last&&!busy()&&!audioReady){window.studioPlayer.set('audio',last.url);audioReady=true;msg('studio','Last recording: '+last.title);update();}}catch(e){showError('studio',e);}})();
+(async()=>{update();createDefaults();try{settings=await invoke('settings');displaySettings();applySettings(settings);const saved=await invoke('load');if(saved){if(typeof saved.text==='string')$('text').value=saved.text;applySettings(saved);}queue.push(...(await invoke('loadQueue')).filter(q=>q&&q.data).slice(0,100).map(q=>({...q,state:q.state==='Generating'?'Interrupted':q.state})));renderQueue();await refresh();await readInfo();await refreshHistory();await refreshVoices();await refreshRecovery();const last=await invoke('latestPreview');if(last&&!busy()&&!audioReady){window.studioPlayer.set('audio',last.url);audioReady=true;msg('studio','Last recording: '+last.title);update();}}catch(e){showError('studio',e);}})();

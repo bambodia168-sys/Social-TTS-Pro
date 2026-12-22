@@ -59,13 +59,33 @@ def segments(text):
         if sentence:parts.append(sentence)
     return parts
 
+def apply_pronunciation(text, rules):
+    """Explicit literal pronunciations; no regex, cascades or implicit translation."""
+    if not rules: return text
+    if not isinstance(rules,str) or len(rules)>6000: raise ValueError("Invalid pronunciation rules.")
+    mapping={}
+    for line in rules.splitlines():
+        if not line.strip():continue
+        if line.count("=>")!=1:raise ValueError("Use one pronunciation rule per line: original => spoken")
+        source,replacement=map(normalize,line.split("=>"))
+        if not source or not replacement or len(source)>80 or len(replacement)>80 or source in mapping:
+            raise ValueError("Pronunciation rules must be unique, non-empty and at most 80 characters per side.")
+        mapping[source]=replacement
+    if len(mapping)>32:raise ValueError("Use at most 32 pronunciation rules.")
+    if not mapping:return text
+    result=re.sub("|".join(re.escape(k) for k in sorted(mapping,key=len,reverse=True)),lambda m:mapping[m.group()],text)
+    if len(result)>100000:raise ValueError("Script is too long after pronunciation substitutions.")
+    return result
+
 def validate(data):
     if data.get("quality", "Studio") not in {"Fast", "Studio", "Maximum"} or data.get("consistency", "Locked") not in {"Locked", "Flexible"}:
         raise ValueError("Invalid voice quality or consistency setting.")
     text = normalize(data["text"])
     if not text or len(text) > 100000: raise ValueError("Enter 1–100,000 characters.")
+    text=apply_pronunciation(text,data.get("pronunciation"))
     engine = data["engine"]
     if engine not in MODELS: raise ValueError("Unknown engine.")
+    if data.get("replaceSegment") is not None and engine!="vox": raise ValueError("Segment regeneration requires VoxCPM2.")
     if data["language"] not in LANGS: raise ValueError("Unknown language.")
     if engine == "kokoro" and (languages(text) - {"en"} or data["language"] not in {"auto", "en"}):
         raise ValueError("Kokoro English cannot synthesize Khmer or Chinese. Choose VoxCPM2.")
@@ -264,6 +284,7 @@ def device_reason(requested, chosen, health, engine):
 def checkpoint_signature(d,reference):
     signature={k:d.get(k) for k in ("engine","language","voice","style","emotion","tone","quality","consistency","pause","speed")}
     signature["reference"]=digest(reference) if reference else None
+    if d.get("pronunciation"):signature["pronunciation"]=d["pronunciation"]
     return signature
 
 def assemble_if_complete(d,target,chunks):
@@ -271,7 +292,7 @@ def assemble_if_complete(d,target,chunks):
     No model imports or loading are needed; the existing plan signature still binds
     script, weights, output rate and all voice settings.
     """
-    if not d.get("checkpointDir"): return False
+    if not d.get("checkpointDir") or d.get("replaceSegment") is not None: return False
     if __package__: from .checkpoint import Checkpoint,valid_wav
     else: from checkpoint import Checkpoint,valid_wav
     plan_path=Path(d["checkpointDir"])/"plan.json"
@@ -324,6 +345,9 @@ def synthesize(d):
     import numpy as np
     import soundfile as sf
     import torch
+    threads=os.environ.get("SOCIAL_TTS_CPU_THREADS","0")
+    if threads.isdecimal() and 1<=int(threads)<=32 and torch.get_num_threads()!=int(threads):
+        torch.set_num_threads(int(threads))
     health=_CACHE.get("health")
     if not health or _CACHE.get("health_engine")!=engine:
         report("progress",stage="health",message="Checking speech runtime")
@@ -353,7 +377,10 @@ def synthesize(d):
         _CACHE["failed_reason"]=failure
 
 def generate_audio(d,engine,target,device,health,chunks,np,sf,torch):
+    loaded_at=time.monotonic()
+    previous_model_id=id(_CACHE.get("model"))
     model,rate=cached_engine(engine,target,device)
+    report("progress",stage="load",message="Speech model ready",device=device,modelLoadSeconds=round(time.monotonic()-loaded_at,2),warmModel=previous_model_id==id(model),cpuThreads=torch.get_num_threads() if hasattr(torch,"get_num_threads") else None)
     _CACHE.update(health=health,health_engine=engine)
     if __package__:
         from .voice import generate_checked, reference_clip, vox_kwargs, generate_with_reference_cache
@@ -366,7 +393,11 @@ def generate_audio(d,engine,target,device,health,chunks,np,sf,torch):
     anchor=Path(d["voiceAnchor"]) if locked and d.get("voiceAnchor") else None
     if reference and not reference.is_file():raise ValueError("Saved voice reference is missing.")
     import tempfile
-    cache={}
+    # Keep only one encoded reference in the warm model session. A content hash
+    # allows reuse across independent copies of the same approved voice.
+    if _CACHE.get("promptModel") is not model:
+        _CACHE.update(promptModel=model,promptCache={})
+    cache=_CACHE["promptCache"]
     with tempfile.TemporaryDirectory(prefix="social-voice-") as temp:
         anchor_path=anchor or Path(temp)/"anchor.wav"
         revision=json.loads((target/".social-model.json").read_text(encoding="utf-8")).get("revision") if (target/".social-model.json").exists() else None
@@ -383,16 +414,32 @@ def generate_audio(d,engine,target,device,health,chunks,np,sf,torch):
                 clip=reference_clip(cp.read(i,np),rate)
                 if clip is not None:
                     atomic_audio(sf,anchor_path,clip,rate);reference=anchor_path;break
+        replacement=d.get("replaceSegment")
+        if replacement is not None:
+            if type(replacement) is not int or not 0<=replacement<len(chunks) or completed!=len(chunks):
+                raise ValueError("A segment repair requires all original checkpoints.")
+            if locked and reference is None:
+                raise ValueError("The original locked voice reference is missing.")
+        reference_key=digest(reference) if reference else None
+        seed=int(d.get("seedVariant",0))
         if engine=="vox":
             def generate(s,attempt):
-                torch.manual_seed(42+attempt*997)
+                torch.manual_seed(42+attempt*997+seed)
                 with torch.inference_mode():
-                    return generate_with_reference_cache(model,vox_kwargs(d,s,reference),cache)
+                    return generate_with_reference_cache(model,vox_kwargs(d,s,reference),cache,reference_key)
         else:
             voice=str(target/"voices"/("am_michael.pt" if d["voice"]=="Man" else "af_heart.pt"))
             def generate(s,attempt):
                 parts=[a.detach().cpu().numpy() for _,_,a in model(s,voice=voice,speed=1.0) if a is not None]
                 return np.concatenate(parts) if parts else np.empty(0,dtype=np.float32)
+        if replacement is not None:
+            report("progress",stage="synthesis",message=f"Regenerating segment {replacement+1} / {len(chunks)} · {device.upper()}",percent=0,completed=0,sentences=1,device=device)
+            audio=generate_checked(lambda attempt:generate(chunks[replacement],attempt),rate,lambda error:report("progress",stage="synthesis",message="Retrying repaired segment: "+str(error),percent=0))
+            cp.save(replacement,sf,audio)
+            report("progress",stage="encode",message="Reassembling revised recording from saved segments",percent=95,device=device,audioSeconds=round(cp.duration(len(chunks)),1))
+            cp.assemble(d["output"],float(d["pause"]))
+            report("complete",sample_rate=rate,device=device,health=health,voiceReference=bool(reference),voiceAnchor=bool(anchor and anchor.is_file()))
+            return
         if completed:
             report("progress",stage="synthesis",message=f"Resuming from {completed} saved segments.",percent=round(completed*95/len(chunks)),completed=completed,sentences=len(chunks),device=device,audioSeconds=round(saved_seconds,1))
         for i in range(completed,len(chunks)):
@@ -405,7 +452,7 @@ def generate_audio(d,engine,target,device,health,chunks,np,sf,torch):
             if locked and reference is None:
                 clip=reference_clip(audio,rate)
                 if clip is not None:
-                    atomic_audio(sf,anchor_path,clip,rate);reference=anchor_path
+                    atomic_audio(sf,anchor_path,clip,rate);reference=anchor_path;reference_key=digest(reference)
             cp.save(i,sf,audio)
             now=time.monotonic()
             saved_seconds+=len(audio)/rate

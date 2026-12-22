@@ -25,6 +25,8 @@ def prepare_audio(samples, rate):
         raise ValueError("Model returned empty, very short or non-finite audio.")
     if np.mean(np.abs(a) >= .999) > .015:
         raise ValueError("Model returned heavily clipped audio.")
+    # Remove DC offset before measuring active speech; never introduce pitch shifts.
+    a = a - np.float32(np.mean(a, dtype=np.float64))
     peak = float(np.max(np.abs(a)))
     frame = max(1, int(rate * .04))
     if a.size >= frame:
@@ -91,19 +93,20 @@ def generate_checked(generate, rate, on_retry=lambda error: None):
                 raise
             on_retry(error)
 
-def generate_with_reference_cache(model, kwargs, cache):
+def generate_with_reference_cache(model, kwargs, cache, reference_key=None):
     """Use the model's public prompt-cache methods when exposed by the pinned runtime.
     Preserve guidance, diffusion steps and retry semantics; fall back to the wrapper
-    if the API is not supported. Cache lifetime is one generation/device.
+    if the API is not supported. Cache lifetime is bounded to one loaded model/device and one reference.
     """
     reference=kwargs.get("reference_wav_path")
     tts=getattr(model,"tts_model",None)
     if not reference or not callable(getattr(tts,"build_prompt_cache",None)) or not callable(getattr(tts,"generate_with_prompt_cache",None)) or cache.get("disabled"):
         return model.generate(**kwargs)
     try:
-        if cache.get("reference")!=reference:
+        key=reference_key or reference
+        if cache.get("reference")!=key:
             cache["features"]=tts.build_prompt_cache(reference_wav_path=reference)
-            cache["reference"]=reference
+            cache["reference"]=key
         wav,_,_=tts.generate_with_prompt_cache(target_text=re.sub(r"\s+"," ",kwargs["text"]),prompt_cache=cache["features"],cfg_value=kwargs["cfg_value"],inference_timesteps=kwargs["inference_timesteps"],retry_badcase=kwargs["retry_badcase"],max_len=kwargs["max_len"])
         return wav.squeeze(0).cpu().numpy()
     except (TypeError,AttributeError,NotImplementedError):

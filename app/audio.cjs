@@ -7,7 +7,7 @@ const PEAKS=96;
 
 // Only resolve generated audio that the application already owns. Never accept a
 // native filesystem path or arbitrary scheme from the renderer.
-function resolveAudio(value,{preview,history,jobs}){
+function resolveAudio(value,{preview,history,jobs,voices}){
  try{
   const u=new URL(value);
   if(u.protocol!=='studio-audio:'||u.username||u.password||u.port||u.hash)return null;
@@ -15,9 +15,12 @@ function resolveAudio(value,{preview,history,jobs}){
   if(u.hostname==='history'&&u.pathname.endsWith('.wav')){
    const id=u.pathname.slice(1,-4);if(isHistoryId(id))return history.audio(id);
   }
-  if(u.hostname==='segment'){
+  if(u.hostname==='voice'&&u.pathname.endsWith('.wav')){
+   const id=u.pathname.slice(1,-4);if(isHistoryId(id))return voices.audio(id);
+  }
+  if(['segment','history-segment'].includes(u.hostname)){
    const match=/^\/([0-9a-f-]{36})\/(\d{1,6})\.wav$/.exec(u.pathname);
-   if(match&&isHistoryId(match[1]))return jobs.segment(match[1],Number(match[2])).file;
+   if(match&&isHistoryId(match[1]))return (u.hostname==='segment'?jobs:history).segment(match[1],Number(match[2])).file;
   }
  }catch{}
  return null;

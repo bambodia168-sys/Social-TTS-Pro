@@ -34,7 +34,8 @@ def valid_wav(file,rate):
         with wave.open(str(file),"rb") as f:
             if f.getnchannels()!=1 or f.getsampwidth()!=2 or f.getframerate()!=rate or not f.getnframes():return False
             n=f.getnframes()
-            return len(f.readframes(n))==n*2
+            f.setpos(n-1)
+            return len(f.readframes(1))==2
     except (OSError,EOFError,wave.Error):return False
 
 class Checkpoint:
@@ -46,7 +47,9 @@ class Checkpoint:
         if plan.exists():
             previous=json.loads(plan.read_text(encoding="utf-8"))
             if previous.get("signature")!=signature:raise ValueError("Saved conversion uses different model weights or voice settings. Keep the checkpoint and start a new conversion if needed.")
-        else:atomic_json(plan,dict(signature=signature,total=len(chunks),sampleRate=rate))
+            if previous.get("chunks") is None:
+                atomic_json(plan,dict(previous,chunks=chunks))
+        else:atomic_json(plan,dict(signature=signature,total=len(chunks),sampleRate=rate,chunks=chunks))
     def part(self,i):return self.root/f"segment-{i:06d}.wav"
     def completed(self):
         count=0
