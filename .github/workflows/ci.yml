@@ -1,0 +1,116 @@
+name: Build desktop candidates
+on:
+  push:
+    branches: [main, 'development/**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy
+      - run: npm test
+      - run: node --check app/main.cjs && node --check app/preload.cjs && node --check app/renderer.js && node --check app/runtime.cjs && node --check app/session.cjs && node --check app/history.cjs && node --check app/jobs.cjs && node --check app/player.js && node --check app/audio.cjs && node --check app/voices.cjs && python -m compileall -q runtime
+  runtime-imports-macos-arm64:
+    needs: tests
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install FFmpeg 7 shared libraries
+        run: brew install ffmpeg@7
+      - name: Verify pinned VoxCPM2 Python runtime
+        run: |
+          python -m venv .runtime-test/vox
+          .runtime-test/vox/bin/python -m pip install voxcpm==2.0.3 torch==2.8.0 torchaudio==2.8.0 torchcodec==0.7.0 huggingface_hub soundfile numpy
+          .runtime-test/vox/bin/python -m pip check
+          export DYLD_LIBRARY_PATH="$(brew --prefix ffmpeg@7)/lib"
+          export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1
+          printf '{"engine":"vox"}' | .runtime-test/vox/bin/python -u runtime/worker.py health
+      - name: Verify pinned Kokoro Python runtime
+        run: |
+          python -m venv .runtime-test/kokoro
+          .runtime-test/kokoro/bin/python -m pip install kokoro==0.9.4 torch==2.8.0 'misaki[en]' huggingface_hub numpy soundfile
+          .runtime-test/kokoro/bin/python -m spacy download en_core_web_sm
+          .runtime-test/kokoro/bin/python -m pip check
+          export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1
+          printf '{"engine":"kokoro"}' | .runtime-test/kokoro/bin/python -u runtime/worker.py health
+  native-build:
+    needs: tests
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            args: --win --x64
+            name: windows-x64
+          - runner: macos-15
+            args: --mac --arm64
+            name: macos-arm64
+          - runner: macos-15-intel
+            args: --mac --x64
+            name: macos-x64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci --no-audit --no-fund
+      - run: npm run dist -- ${{ matrix.args }}
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: Windows packaged application smoke test
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist/win-unpacked/Social TTS Pro.exe" -ArgumentList "--studio-smoke-test" -PassThru -Wait
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+      - name: macOS packaged application smoke test
+        if: runner.os == 'macOS'
+        run: |
+          binary=$(find dist -path '*/Social TTS Pro.app/Contents/MacOS/Social TTS Pro' -type f | head -1)
+          test -n "$binary"
+          "$binary" --studio-smoke-test
+      - name: Verify final macOS DMG signature
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          dmg=$(find dist -maxdepth 1 -name '*.dmg' -type f | head -1)
+          test -n "$dmg"
+          hdiutil verify "$dmg"
+          mount=$(mktemp -d)
+          hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount"
+          trap 'hdiutil detach "$mount"; rmdir "$mount"' EXIT
+          app="$mount/Social TTS Pro.app"
+          test -f "$app/Contents/_CodeSignature/CodeResources"
+          codesign --verify --deep --strict --verbose=2 "$app"
+      - name: Calculate installer checksums (macOS)
+        if: runner.os == 'macOS'
+        run: cd dist && shasum -a 256 *.dmg > SHA256SUMS.txt
+      - name: Calculate installer checksums (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-ChildItem dist/*.exe | ForEach-Object { "$( (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower() )  $($_.Name)" } | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: development-candidate-${{ matrix.name }}
+          path: |
+            dist/*.dmg
+            dist/*.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
