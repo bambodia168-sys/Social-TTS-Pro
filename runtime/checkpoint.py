@@ -54,6 +54,11 @@ class Checkpoint:
             if not valid_wav(self.part(i),self.rate):break
             count+=1
         return count
+    def duration(self,count):
+        seconds=0.0
+        for i in range(count):
+            with wave.open(str(self.part(i)),"rb") as f:seconds+=f.getnframes()/f.getframerate()
+        return seconds
     def read(self,i,np):
         with wave.open(str(self.part(i)),"rb") as f:return np.frombuffer(f.readframes(f.getnframes()),dtype="<i2").astype(np.float32)/32768
     def save(self,i,sf,audio):atomic_audio(sf,self.part(i),audio,self.rate)

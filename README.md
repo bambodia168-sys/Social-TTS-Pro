@@ -6,10 +6,10 @@
 
 Social TTS Pro converts Khmer, English, Chinese, and mixed-language scripts into narration for news, education, videos, audiobooks, and character dialogue without paid speech APIs.
 
-**Status:** v0.1.4 — long-form conversion and recovery candidate; production multilingual synthesis and signing verification remain release gates. See [implementation status](docs/IMPLEMENTATION_STATUS.md).
+**Status:** v0.1.5 — acceleration diagnostics and checkpoint preview candidate; production multilingual synthesis and signing verification remain release gates. See [implementation status](docs/IMPLEMENTATION_STATUS.md).
 
 ## Product metadata
-- Version: 0.1.4 (development candidate)
+- Version: 0.1.5 (development candidate)
 - Author: Ton Samith
 - Website: https://tonsamith.com
 - Target: Windows x64 and macOS Apple Silicon; Intel macOS shell builds are provided for development, but the pinned Intel speech runtime is not supported yet
@@ -65,3 +65,9 @@ Every successful new Studio generation and Queue synthesis is saved automaticall
 ### Long-form conversion and recovery (v0.1.4)
 The fixed 45-minute synthesis deadline is removed. Long scripts are rendered in segments at sentence and safe clause boundaries, with an immutable job manifest and atomically published PCM WAV checkpoints. The progress panel shows completed segments and the worker heartbeat, not guessed inference percentages. Pause preserves completed segments. Reopen Studio and choose **Resume** under unfinished conversions; the last incomplete segment is rendered again. A closed window can continue in the background (enabled by default); reopen from the tray or Dock, or choose Pause and quit. A fully powered-off computer cannot synthesize. Existing v0.1.3 failures cannot be reconstructed as they had no durable segment journal. Resume is explicit and does not replace your current draft.
 New defaults select Auto (CUDA, then MPS, then CPU), keeping Studio 20 steps. Explicit existing CPU selections are preserved; choose Auto to try hardware acceleration. Reference features are cached within a conversion when supported by the installed VoxCPM2 API. CPU fallback retains saved segments. Actual inference performance and voice quality require hardware A/B measurement. The new player provides play/pause, ten-second seek controls, timeline and volume; light/dark appearance is saved locally.
+
+
+### Acceleration diagnostics and checkpoint preview (v0.1.5)
+The compute selector appears immediately under Engine. **Check hardware** performs runtime imports and a small GPU tensor test when available; it is not a full speech benchmark. Auto tries a tested CUDA/MPS device first. Older drafts with explicit CPU mode stay unchanged. On macOS the optional CPU fallback setting now enables PyTorch's per-operator MPS fallback before importing Torch, rather than immediately abandoning the accelerator for unsupported operations. The worker reports the selected device and the reason for whole-job CPU fallback; some MPS operations may still run on CPU. No quality-step reduction or model replacement is performed.
+The progress panel shows completed audio duration (before pauses/mastering), measured audio-seconds per wall-second for newly rendered segments, latest segment duration, and a character-weighted ETA. Heartbeats do not erase the device indicator. Listen to the latest committed raw segment while rendering or from an unfinished conversion; this does not replace or export the main preview. Recovery allows selecting a different compute device while retaining the original script, settings, model revision, voice anchor, and completed audio. Fully checkpointed renders can assemble without loading the model again.
+Actual speedups and perceptual voice consistency must be verified on real hardware; CPU fallback and per-operator dispatch may be slower on some systems. Existing v0.1.4 checkpoints are compatible, but finish or explicitly pause active work before replacing the app.

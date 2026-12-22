@@ -17,6 +17,24 @@ class JobStore{
   try{if(reference){const dest=path.join(stage,'reference.wav');fs.copyFileSync(reference,dest);syncFile(dest);}atomicWrite(path.join(stage,'job.json'),job);fs.renameSync(stage,this.dir(id));syncDirectory(this.root);return job;}
   catch(e){fs.rmSync(stage,{recursive:true,force:true});throw e;}
  }
+ setDevice(id,device){
+  if(!['auto','cpu','cuda','mps'].includes(device))throw Error('Invalid compute device.');
+  const j=this.get(id);j.data.device=j.data.engine==='kokoro'?'cpu':device;
+  atomicWrite(path.join(this.dir(id),'job.json'),j);return j;
+ }
+ checkpoint(id){
+  this.get(id);const dir=path.join(this.dir(id),'checkpoints');
+  const plan=JSON.parse(fs.readFileSync(path.join(dir,'plan.json'),'utf8'));
+  if(!Number.isInteger(plan.total)||plan.total<1||plan.total>100000||!Number.isInteger(plan.sampleRate)||plan.sampleRate<8000||plan.sampleRate>192000)throw Error('Invalid conversion plan.');
+  return {dir,total:plan.total,sampleRate:plan.sampleRate};
+ }
+ segment(id,index){
+  const {dir,total,sampleRate}=this.checkpoint(id);
+  if(!Number.isInteger(index)||index<0||index>=total)throw Error('Invalid segment.');
+  const file=path.join(dir,'segment-'+String(index).padStart(6,'0')+'.wav'),meta=waveInfo(file);
+  if(meta.sampleRate!==sampleRate)throw Error('Invalid saved segment.');
+  return {file,duration:meta.duration};
+ }
  update(id,state,error=null){const j=this.get(id);j.state=state;j.error=error;atomicWrite(path.join(this.dir(id),'job.json'),j);return j;}
  list(){
   if(!fs.existsSync(this.root))return [];
@@ -24,11 +42,11 @@ class JobStore{
   for(const child of fs.readdirSync(this.root,{withFileTypes:true})){
    if(!child.isDirectory()||!isHistoryId(child.name))continue;
    try{
-    const j=this.get(child.name),dir=path.join(this.dir(j.id),'checkpoints');let total=0,done=0;
-    try{const plan=JSON.parse(fs.readFileSync(path.join(dir,'plan.json'),'utf8'));total=Number.isInteger(plan.total)?Math.min(100000,Math.max(0,plan.total)):0;
-     for(let i=0;i<total;i++){const f=path.join(dir,'segment-'+String(i).padStart(6,'0')+'.wav');try{const m=waveInfo(f);if(m.sampleRate!==plan.sampleRate)break;done++;}catch{break;}}
+    const j=this.get(child.name);let total=0,done=0,audioSeconds=0;
+    try{const plan=this.checkpoint(j.id);total=plan.total;
+     for(let i=0;i<total;i++){const f=path.join(plan.dir,'segment-'+String(i).padStart(6,'0')+'.wav');try{const m=waveInfo(f);if(m.sampleRate!==plan.sampleRate)break;done++;audioSeconds+=m.duration;}catch{break;}}
     }catch{}
-    list.push({id:j.id,createdAt:j.createdAt,text:j.data.text.slice(0,150),engine:j.data.engine,voice:j.data.voice,quality:j.data.quality,source:j.source,state:j.state,completed:done,total,error:j.error||null});
+    list.push({id:j.id,createdAt:j.createdAt,text:j.data.text.slice(0,150),engine:j.data.engine,voice:j.data.voice,quality:j.data.quality,device:j.data.device||'auto',source:j.source,state:j.state,completed:done,total,audioSeconds,error:j.error||null});
    }catch{}
   }
   return list.sort((a,b)=>b.createdAt.localeCompare(a.createdAt));

@@ -74,3 +74,38 @@ class CheckpointTests(unittest.TestCase):
         for s in ["One","Two","Three"]:generate_with_reference_cache(model,vox_kwargs(dict(BASE,quality="Studio"),s,"ref.wav"),cache)
         self.assertEqual(model.tts_model.encodes,1)
         self.assertTrue(all(call["inference_timesteps"]==20 and call["retry_badcase"] for call in model.tts_model.calls))
+
+    def test_completed_checkpoint_assembles_with_no_model_load(self):
+        import json
+        from runtime.worker import assemble_if_complete, checkpoint_signature
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            (root/".social-model.json").write_text(json.dumps({"revision":"test"}))
+            d=dict(BASE,quality="Studio",device="cpu",checkpointDir=str(root/"cp"),output=str(root/"final.wav"),voiceAnchor=str(root/"anchor.wav"))
+            chunks=["First.","Second."]
+            cp=Checkpoint(d["checkpointDir"],chunks,RATE,checkpoint_signature(d,None),"test")
+            atomic_audio(FakeSF,Path(d["voiceAnchor"]),signal(),RATE)
+            cp.save(0,FakeSF,signal())
+            self.assertFalse(assemble_if_complete(d,root,chunks))
+            cp.save(1,FakeSF,signal())
+            original=cp.part(0).read_bytes()
+            with patch("runtime.worker.cached_engine",side_effect=AssertionError("must not load model")),patch("runtime.worker.report") as report:
+                self.assertTrue(assemble_if_complete(dict(d,device="mps"),root,chunks))
+                self.assertEqual(report.call_args_list[-1].args,("complete",))
+                self.assertEqual(report.call_args_list[-1].kwargs["device"],"saved segments")
+            with wave.open(d["output"],"rb") as f:self.assertEqual(f.getnframes(),int(RATE*3.25))
+            self.assertEqual(cp.part(0).read_bytes(),original)
+            with self.assertRaises(ValueError):assemble_if_complete(dict(d,quality="Fast"),root,chunks)
+
+    def test_telemetry_is_based_on_saved_audio_and_elapsed_time(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            d=dict(BASE,output=str(root/"raw.wav"),quality="Studio")
+            with patch("runtime.worker.cached_engine",return_value=(FakeModel(),RATE)),patch("runtime.worker.report") as report:
+                generate_audio(d,"vox",root,"cpu",{},["Long first segment.","Second."],np,FakeSF,FakeTorch)
+            saved=[c.kwargs for c in report.call_args_list if "renderRate" in c.kwargs]
+            self.assertEqual(len(saved),2)
+            self.assertEqual(saved[-1]["audioSeconds"],3.0)
+            self.assertGreater(saved[-1]["renderRate"],0)
+            self.assertEqual(saved[-1]["etaSeconds"],0)
+            self.assertEqual(saved[-1]["completed"],2)

@@ -18,3 +18,21 @@ test('unfinished conversion survives reopen with independent reference; committe
   jobs.delete(job.id);assert.equal(jobs.list().length,0);assert.equal(history.get(job.id).hasAudio,true);
  }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
+test('v0.1.4 checkpoint can be listened to and resumed with a different device without changing audio or settings',()=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'social-job-device-'));
+ try{
+  const jobs=new JobStore(root),job=jobs.create({...data,device:'cpu'},null),dir=jobs.dir(job.id),cp=path.join(dir,'checkpoints');
+  fs.mkdirSync(cp);atomicWrite(path.join(cp,'plan.json'),{total:3,sampleRate:48000});
+  const file=path.join(cp,'segment-000000.wav');wav(file);
+  const previous=fs.readFileSync(file);
+  assert.equal(jobs.segment(job.id,0).duration,1);
+  assert.equal(jobs.list()[0].audioSeconds,1);
+  assert.throws(()=>jobs.segment(job.id,1));assert.throws(()=>jobs.segment(job.id,-1));assert.throws(()=>jobs.segment(job.id,'../'));assert.throws(()=>jobs.segment('../escape',0));
+  jobs.setDevice(job.id,'mps');
+  const reopened=new JobStore(root).get(job.id);
+  assert.deepEqual(reopened.data,{...job.data,device:'mps'});
+  assert.deepEqual(fs.readFileSync(file),previous);
+  assert.equal(jobs.list()[0].completed,1);assert.equal(jobs.list()[0].device,'mps');
+  assert.throws(()=>jobs.setDevice(job.id,'nonsense'));
+ }finally{fs.rmSync(root,{recursive:true,force:true});}
+});

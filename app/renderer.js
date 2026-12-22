@@ -11,13 +11,14 @@ const messages={history:'historyMessage',studio:'message',models:'modelMessage',
 const tasks={studio:['studioTask','studioPhase','studioElapsed','progress','studioDetail'],models:['modelTask','modelPhase','modelElapsed','modelProgress','modelDetail'],queue:['queueTask','queuePhase','queueElapsed','queueProgress','queueDetail']};
 const errors={studio:'studioError',models:'modelError',queue:'queueError'};
 let profiles={saved:[],canSave:null};
-let pendingConversions=[],lastWorkerSignal=0;
+let pendingConversions=[],lastWorkerSignal=0,segmentRequest=0,lastVoxDevice='auto';
 let historyItems=[],historySelected=null,historyEntry=null,historyVoiceId=null,historyLimit=30,historyFetch=0,historyDetailFetch=0;
 let active=null,currentPage='studio',ready=[],audioReady=false,saveTimer,settings={},info={},queueWrites=Promise.resolve();
 const queue=[];
+for(const id of ['audio','historyAudio','segmentAudio'])$(id).addEventListener('play',()=>{for(const other of ['audio','historyAudio','segmentAudio'])if(other!==id)$(other).pause();});
 const busy=()=>Boolean(active);
 function options(id,list){const old=$(id).value;$(id).replaceChildren(...list.map(v=>new Option(v,v)));if(list.includes(old))$(id).value=old;}
-function data(){const value=Object.fromEntries(fields.map(id=>[id,['speed','pause'].includes(id)?Number($(id).value):$(id).value]));if(historyVoiceId&&value.engine==='vox'&&value.consistency==='Locked')value.historyVoiceId=historyVoiceId;return value;}
+function data(){const value=Object.fromEntries(fields.map(id=>[id,['speed','pause'].includes(id)?Number($(id).value):$(id).value]));if(value.engine==='kokoro')value.device='cpu';if(historyVoiceId&&value.engine==='vox'&&value.consistency==='Locked')value.historyVoiceId=historyVoiceId;return value;}
 function msg(page,message){$(messages[page]).textContent=message;}
 function modelState(m){return !m?.model?'Model required':!m.runtime?'Runtime missing':m.error?'Runtime needs attention':m.health?'Runtime checked · weights present':'Weights present · runtime not checked';}
 function update(){
@@ -32,11 +33,17 @@ function update(){
  $('voiceProfileStatus').textContent=locked&&historyVoiceId?'Reusing the selected recording’s saved voice reference.':!locked?'Voice identity may change between sentences.':saved?'Saved profile · reused for every script with this voice.':'First suitable sentence becomes the voice reference. Preview, then save this voice to reuse it.';
  $('saveVoice').disabled=busy()||!locked||saved||profiles.canSave!==role;
  $('resetVoice').disabled=busy()||!vox||!saved;
- $('style').disabled=busy()||!vox;$('emotion').disabled=busy()||!vox;$('tone').disabled=busy()||!vox;$('device').disabled=busy()||!vox;if(!vox)$('device').value='cpu';
+ $('style').disabled=busy()||!vox;$('emotion').disabled=busy()||!vox;$('tone').disabled=busy()||!vox;$('device').disabled=busy()||!vox;
  for(const id of ['text','language','engine','voice','speed','pause','format','import','save'])$(id).disabled=busy();
  $('capability').textContent=vox?'Studio quality keeps 20 synthesis steps. Voice locking reduces drift but does not guarantee pronunciation or identity.':'English-only; advanced delivery controls are unavailable.';
  if(vox&&$('device').value==='cpu')$('capability').textContent+=' CPU can be slow; select Auto to try hardware acceleration.';
  const installed=ready.find(m=>m.engine===$('engine').value);$('modelStatus').textContent=modelState(installed)+(installed?.error?' · '+installed.error:'');
+ const mode=$('device').value,health=installed?.health,usable=d=>health?.[d]&&health[d+'Probe']!==false;
+ $('computeHint').textContent=!vox?'Kokoro runs on CPU.':mode==='cpu'?'CPU selected · may be slow for long scripts.':!health?'Check hardware to detect available acceleration.':mode==='auto'?(usable('cuda')?'NVIDIA CUDA detected.':usable('mps')?'Apple MPS detected.':'No usable GPU accelerator; Auto uses CPU.'):(usable(mode)?mode.toUpperCase()+' detected.':mode.toUpperCase()+' unavailable. CPU fallback depends on Settings.');
+ if(vox&&health?.mpsProbe===false)$('computeHint').textContent+=' MPS device test failed.';
+ else if(vox&&health?.mpsProbe===true)$('computeHint').textContent+=' MPS device test passed.';
+ if(vox&&installed?.compute)$('computeHint').textContent+=' Last selection: '+String(installed.compute.device).toUpperCase()+'.';
+ $('checkDevice').disabled=busy()||!installed?.runtime;
  $('count').textContent=$('text').value.length.toLocaleString()+' characters';
  $('speedValue').textContent=Number($('speed').value).toFixed(2)+'×';$('pauseValue').textContent=Number($('pause').value).toFixed(2)+' s';
  $('generate').disabled=busy()||!$('text').value.trim();
@@ -47,7 +54,7 @@ function update(){
  for(const id of ['applyDefaults','saveSettings','chooseFfmpeg'])$(id).disabled=busy();
  document.querySelectorAll('.model-action').forEach(b=>b.disabled=busy()||b.dataset.enabled!=='yes');
  for(const id of ['historyReuse','historyRestore','historyName','historyRename','historyFormat','historyExport','historyDelete'])$(id).disabled=busy()||!historyEntry||((id==='historyReuse')&&!historyEntry.hasReference)||((id==='historyExport'||id==='historyRestore')&&!historyEntry.hasAudio);
- document.querySelectorAll('.recovery-actions button').forEach(b=>b.disabled=busy());
+ document.querySelectorAll('.recovery-actions button,.recovery-actions select').forEach(b=>b.disabled=busy()||b.dataset.unavailable==='yes');
  $('backgroundTask').hidden=!active||currentPage===active.page;
 }
 async function invoke(name,...args){const r=await api[name](...args);if(!r.ok){const e=Error(r.error||'Operation failed');e.detail=r.detail;throw e;}return r.value;}
@@ -55,7 +62,7 @@ function showError(page,e){msg(page,e.message);if(errors[page]){const el=$(error
 function clearError(page){if(errors[page]){$(errors[page]).hidden=true;$(errors[page]).querySelector('pre').textContent='';}}
 function page(name){
  if(name!=='history')$('historyAudio').pause();
- if(name!=='studio')$('audio').pause();
+ if(name!=='studio'){$('audio').pause();$('segmentAudio').pause();}
  currentPage=name;document.querySelectorAll('.page').forEach(e=>e.hidden=e.id!==name);document.querySelectorAll('.nav').forEach(e=>e.classList.toggle('active',e.dataset.page===name));
  const headings={history:['History','Find, replay and reuse your generated voices.'],studio:['Text to speech','Write, direct and produce natural narration.'],queue:['Batch queue','Generate and recover multiple scripts.'],models:['Model manager','Install, repair and verify local speech engines.'],settings:['Settings','Configure your local voice studio.']};
  $('heading').textContent=headings[name][0];$('subheading').textContent=headings[name][1];document.querySelector('.header-actions').hidden=name!=='studio';update();if(name==='history')refreshHistory().catch(e=>showError('history',e));
@@ -65,19 +72,42 @@ $('backgroundView').onclick=()=>{if(active)page(active.page);};
 $('backgroundCancel').onclick=$('cancel').onclick=$('modelCancel').onclick=$('queueCancel').onclick=()=>{if(active){msg(active.page,active.type==='generate'||active.type==='batch'?'Pausing · saved segments retained…':'Cancelling…');invoke('cancel').catch(e=>showError(active?.page||currentPage,e));}};
 function begin(page,type,message,engine){
  if(active)return false;
- active={page,type,start:Date.now(),engine,message};lastWorkerSignal=Date.now();if(page==='studio'){$('checkpointCount').textContent='Preparing conversion';$('workerStatus').textContent='Starting worker';}clearError(page);msg(page,message);
+ active={page,type,start:Date.now(),engine,message};lastWorkerSignal=Date.now();if(page==='studio'){
+  closeSegment();$('checkpointCount').textContent=type==='generate'?'Preparing conversion':'Checking runtime';$('workerStatus').textContent='Starting worker';
+  $('deviceReason').hidden=true;$('deviceReason').textContent='';
+  for(const id of ['savedDuration','renderRate','lastSegmentTime','renderEta'])$(id).textContent='—';
+  $('listenSegment').disabled=true;$('segmentAvailability').textContent='Preview a completed segment before the full render finishes.';
+  $('studioTask').classList.toggle('is-render',type==='generate');$('studioTask').classList.remove('rendering-active');
+ }clearError(page);msg(page,message);
  const task=tasks[page];if(task){$(task[0]).hidden=false;$(task[1]).textContent=message;$(task[3]).removeAttribute('value');$(task[4]).textContent='';}
  if(page==='models')$('downloadMetrics').hidden=true;
  $('backgroundText').textContent=message;update();renderQueue();renderRecovery();return true;
 }
-function finish(message){if(!active)return;const page=active.page,task=tasks[page];if(task){$(task[0]).hidden=true;$(task[3]).removeAttribute('value');}if(message)msg(page,message);active=null;update();renderQueue();renderRecovery();}
+function finish(message){if(!active)return;const page=active.page,task=tasks[page];if(task){$(task[0]).hidden=true;$(task[3]).removeAttribute('value');}if(page==='studio')closeSegment();if(message)msg(page,message);active=null;update();renderQueue();renderRecovery();}
 const bytes=n=>n==null||!Number.isFinite(n)?'—':n>=1024**3?(n/1024**3).toFixed(2)+' GB':n>=1024**2?(n/1024**2).toFixed(1)+' MB':n>=1024?(n/1024).toFixed(1)+' KB':Math.round(n)+' B';
 const time=s=>s==null||!Number.isFinite(s)?'—':s>=3600?Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m':s>=60?Math.floor(s/60)+'m '+Math.round(s%60)+'s':Math.round(s)+'s';
 function updateProgress(e){
  if(!active)return;
  lastWorkerSignal=Date.now();
- if(e.kind==='heartbeat'){if(active.page==='studio')$('workerStatus').textContent='Worker responding · local processing';return;}
- if(active.page==='studio'&&Number.isInteger(e.completed)){$('checkpointCount').textContent=e.completed+' / '+e.sentences+' segments saved';$('workerStatus').textContent=(e.device||'').toUpperCase()+' · Local processing';}
+ if(e.kind==='heartbeat'){if(active.page==='studio')$('workerStatus').textContent=(active.device?active.device.toUpperCase()+' · ':'')+'Worker responding';return;}
+ if(e.health&&e.engine){const m=ready.find(m=>m.engine===e.engine);if(m){m.health=e.health;m.error=null;update();}}
+ if(active.page==='studio'){
+  if(e.device&&active.device&&active.device!==e.device){
+   for(const id of ['renderRate','lastSegmentTime','renderEta'])$(id).textContent='—';
+  }
+  if(e.device)active.device=e.device;
+  if(e.deviceReason){$('deviceReason').hidden=false;$('deviceReason').textContent=e.deviceReason;const m=ready.find(m=>m.engine===e.engine);if(m)m.compute={device:e.device,reason:e.deviceReason};}
+  $('studioTask').classList.toggle('rendering-active',e.stage==='synthesis'&&Number.isInteger(e.completed)&&e.completed<e.sentences);
+  if(Number.isFinite(e.audioSeconds))$('savedDuration').textContent=time(e.audioSeconds);
+  if(Number.isFinite(e.renderRate))$('renderRate').textContent=e.renderRate.toFixed(3)+'× realtime';
+  if(Number.isFinite(e.segmentSeconds))$('lastSegmentTime').textContent=time(e.segmentSeconds);
+  if(Number.isFinite(e.etaSeconds))$('renderEta').textContent=time(e.etaSeconds);
+  if(Number.isInteger(e.completed)&&e.completed>0&&e.jobId){
+   active.latest={id:e.jobId,index:e.completed-1,total:e.sentences};$('listenSegment').disabled=false;
+   $('segmentAvailability').textContent='Segment '+e.completed+' of '+e.sentences+' saved and ready to preview.';
+  }
+ }
+ if(active.page==='studio'&&Number.isInteger(e.completed)){$('checkpointCount').textContent=e.completed+' / '+e.sentences+' segments saved';$('workerStatus').textContent=(e.device?e.device.toUpperCase()+' · ':'')+'Local processing';}
  if(active.page==='queue'&&Number.isInteger(e.batchIndex)&&queue[active.indices?.[e.batchIndex]]){const item=queue[active.indices[e.batchIndex]];item.state=e.state||item.state;if(e.jobId)item.pendingJobId=e.jobId;renderQueue();persistQueue();}
  const task=tasks[active.page];if(!task)return;
  const labels={runtime:'Installing Python runtime',health:'Checking runtime',metadata:'Checking model inventory',download:e.waiting?'Waiting for data':'Downloading model',verify:'Verifying files',load:'Loading speech model',synthesis:'Generating speech',encode:'Preparing preview audio'};
@@ -115,9 +145,34 @@ async function refresh(){
 $('saveVoice').onclick=async()=>{try{profiles=await invoke('saveVoice',$('voice').value);update();msg('studio','Voice saved locally for this character.');}catch(e){showError('studio',e);}};
 $('resetVoice').onclick=async()=>{try{profiles=await invoke('resetVoice',$('voice').value);update();}catch(e){showError('studio',e);}};
 async function save(){await invoke('save',data());}
-for(const id of fields)$(id).addEventListener('input',()=>{if(['voice','engine','consistency'].includes(id))historyVoiceId=null;update();clearTimeout(saveTimer);saveTimer=setTimeout(()=>save().catch(e=>showError('studio',e)),500);});
+for(const id of fields)$(id).addEventListener('input',()=>{if(id==='engine'){
+ if($('engine').value==='kokoro')lastVoxDevice=$('device').value;
+ else $('device').value=lastVoxDevice;
+ }if(id==='device')lastVoxDevice=$('device').value;
+ if(['voice','engine','consistency'].includes(id))historyVoiceId=null;update();clearTimeout(saveTimer);saveTimer=setTimeout(()=>save().catch(e=>showError('studio',e)),500);});
 $('save').onclick=()=>save().then(()=>msg('studio','Draft saved locally.')).catch(e=>showError('studio',e));
 $('import').onclick=async()=>{try{const t=await invoke('import');if(t!==null){$('text').value=t;update();await save();}}catch(e){showError('studio',e);}};
+$('checkDevice').onclick=async()=>{
+ if(!begin('studio','check','Checking available compute devices…',$('engine').value))return;
+ try{await invoke('check',$('engine').value);finish('Runtime checked. See available devices in Voice direction.');}
+ catch(e){showError('studio',e);finish();}
+ await refresh().catch(e=>showError('studio',e));
+};
+function closeSegment(){segmentRequest++;$('segmentAudio').pause();$('segmentAudio').removeAttribute('src');$('segmentAudio').load();$('segmentPreview').hidden=true;}
+async function listenToSegment(id,index,total){
+ const token=++segmentRequest;
+ try{
+  const result=await invoke('jobSegment',id,index);
+  if(token!==segmentRequest)return;
+  $('audio').pause();$('historyAudio').pause();
+  $('segmentTitle').textContent='Saved segment '+(index+1)+' / '+total+' · '+time(result.duration);
+  $('segmentAudio').src=result.url;$('segmentPreview').hidden=false;
+  await $('segmentAudio').play().catch(()=>{});
+  if(token===segmentRequest)$('segmentPreview').scrollIntoView({block:'nearest'});
+ }catch(e){if(token===segmentRequest)showError('studio',e);}
+}
+$('closeSegment').onclick=closeSegment;
+$('listenSegment').onclick=()=>{if(active?.latest){const {id,index,total}=active.latest;listenToSegment(id,index,total);}};
 $('generate').onclick=async()=>{
  if(busy()||!$('text').value.trim())return;
  if(!begin('studio','generate','Starting local synthesis…',$('engine').value))return;
@@ -228,18 +283,25 @@ async function refreshRecovery(){pendingConversions=await invoke('pendingJobs');
 function renderRecovery(){
  $('recoveryPanel').hidden=pendingConversions.length===0||busy();$('recoveryList').replaceChildren();
  for(const job of pendingConversions){
-  const row=document.createElement('div'),details=document.createElement('div'),title=document.createElement('strong'),meta=document.createElement('p'),actions=document.createElement('div'),resume=document.createElement('button'),discard=document.createElement('button');
-  row.className='recovery-row';details.className='recovery-text';title.textContent=job.text;meta.textContent=(job.total?job.completed+' / '+job.total+' segments saved':'No completed segments yet')+' · '+engineName(job.engine)+' · '+job.voice+' · '+job.quality;
+  const row=document.createElement('div'),details=document.createElement('div'),title=document.createElement('strong'),meta=document.createElement('p'),actions=document.createElement('div'),resume=document.createElement('button'),discard=document.createElement('button'),compute=document.createElement('select'),listen=document.createElement('button');
+  row.className='recovery-row';details.className='recovery-text';title.textContent=job.text;meta.textContent=(job.total?job.completed+' / '+job.total+' segments saved':'No completed segments yet')+' · '+engineName(job.engine)+' · '+job.voice+' · '+job.quality+(job.audioSeconds?' · '+time(job.audioSeconds)+' audio':'');
   if(job.error)meta.textContent+=' · '+String(job.error).slice(0,140);
   actions.className='recovery-actions';resume.type=discard.type='button';resume.textContent='Resume';resume.className='primary';discard.textContent='Discard';resume.disabled=discard.disabled=busy();
+  compute.setAttribute('aria-label','Resume using compute device');
+  compute.replaceChildren(...(job.engine==='vox'?Array.from($('device').options).map(o=>new Option(o.textContent,o.value)):[new Option('CPU','cpu')]));
+  compute.value=job.engine==='kokoro'?'cpu':job.device||'auto';
+  if(job.engine==='kokoro')compute.dataset.unavailable='yes';
+  listen.textContent='Listen';listen.type='button';listen.title='Play the latest saved segment';
+  listen.dataset.unavailable=job.completed>0?'no':'yes';listen.disabled=busy()||!job.completed;
+  listen.onclick=()=>listenToSegment(job.id,job.completed-1,job.total);
   resume.onclick=async()=>{
    if(!begin('studio','generate','Resuming saved conversion…',job.engine))return;
-   try{const result=await invoke('resumeJob',job.id);$('audio').src=result.url;audioReady=true;finish(result.warning||'Resumed conversion completed and saved to History.');await refreshHistory();}
+   try{const result=await invoke('resumeJob',job.id,compute.value);$('audio').src=result.url;audioReady=true;finish(result.warning||'Resumed conversion completed and saved to History.');await refreshHistory();}
    catch(e){showError('studio',e);finish();}
    await refreshRecovery().catch(e=>showError('studio',e));await refresh().catch(e=>showError('studio',e));
   };
-  discard.onclick=async()=>{try{const result=await invoke('discardJob',job.id);if(result.discarded){if(result.clearedPreview){$('audio').pause();$('audio').removeAttribute('src');$('audio').load();audioReady=false;}for(const item of queue)if(item.pendingJobId===job.id)item.pendingJobId=null;persistQueue();await refreshRecovery();msg('studio','Unfinished conversion discarded.');}}catch(e){showError('studio',e);}};
-  details.append(title,meta);actions.append(resume,discard);row.append(details,actions);$('recoveryList').append(row);
+  discard.onclick=async()=>{try{const result=await invoke('discardJob',job.id);if(result.discarded){closeSegment();if(result.clearedPreview){$('audio').pause();$('audio').removeAttribute('src');$('audio').load();audioReady=false;}for(const item of queue)if(item.pendingJobId===job.id)item.pendingJobId=null;persistQueue();await refreshRecovery();msg('studio','Unfinished conversion discarded.');}}catch(e){showError('studio',e);}};
+  details.append(title,meta);actions.append(compute,listen,resume,discard);row.append(details,actions);$('recoveryList').append(row);
  }
 }
 const defaultIds={engine:'Engine',language:'Language',voice:'Voice',quality:'Voice quality',consistency:'Voice consistency',style:'Speech type',emotion:'Emotion',tone:'Tone',device:'Compute device',speed:'Speed',pause:'Sentence pause',format:'Export format'};
@@ -254,7 +316,7 @@ function createDefaults(){
 }
 function displaySettings(){for(const key of Object.keys(defaultIds))if(settings[key]!==undefined)$('default-'+key).value=settings[key];$('defaultFallback').checked=settings.fallback!==false;$('defaultKeepWarm').checked=settings.keepWarm!==false;$('defaultBackground').checked=settings.background!==false;applyTheme(settings.theme||'dark');}
 function getSettings(){const out={};for(const key of Object.keys(defaultIds))out[key]=['speed','pause'].includes(key)?Number($('default-'+key).value):$('default-'+key).value;out.fallback=$('defaultFallback').checked;out.keepWarm=$('defaultKeepWarm').checked;out.background=$('defaultBackground').checked;return out;}
-function applySettings(value){historyVoiceId=value.historyVoiceId||null;for(const id of ['engine','language','quality','consistency','speed','pause','device','format'])if(value[id]!==undefined)$(id).value=value[id];update();for(const id of ['voice','style','emotion','tone'])if(value[id]!==undefined&&Array.from($(id).options).some(o=>o.value===value[id]))$(id).value=value[id];update();}
+function applySettings(value){if(value.engine==='vox'&&value.device)lastVoxDevice=value.device;historyVoiceId=value.historyVoiceId||null;for(const id of ['engine','language','quality','consistency','speed','pause','device','format'])if(value[id]!==undefined)$(id).value=value[id];update();for(const id of ['voice','style','emotion','tone'])if(value[id]!==undefined&&Array.from($(id).options).some(o=>o.value===value[id]))$(id).value=value[id];update();}
 async function readInfo(){info=await invoke('info');$('dataPath').textContent=info.root;$('modelsPath').textContent=info.models;$('diskFree').textContent=info.freeBytes!=null?bytes(info.freeBytes)+' available':'Available disk space unknown';$('ffmpegPath').textContent=info.ffmpeg||'Not detected · choose a folder';$('hardwareInfo').textContent=info.platform+' · '+info.architecture;$('appVersion').textContent='v'+info.version;}
 $('saveSettings').onclick=async()=>{try{settings=await invoke('saveSettings',getSettings());displaySettings();msg('settings','Settings saved.');}catch(e){showError('settings',e);}};
 $('applyDefaults').onclick=async()=>{try{settings=await invoke('saveSettings',getSettings());displaySettings();applySettings(settings);await save();page('studio');msg('studio','Studio defaults applied.');}catch(e){showError('settings',e);}};

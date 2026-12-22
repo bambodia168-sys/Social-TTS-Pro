@@ -47,3 +47,10 @@ test('new defaults prefer acceleration, theme and background persist without low
  assert.equal(s.device,'auto');assert.equal(s.quality,'Studio');assert.equal(s.theme,'light');assert.equal(s.background,false);
  assert.equal(cleanSettings({device:'cpu'}).device,'cpu');
 });
+test('Apple MPS operator fallback is configured before Python import and honors user opt-out',()=>{
+ const original={PYTORCH_ENABLE_MPS_FALLBACK:'0'};
+ assert.equal(workerEnvironment({fallback:true},true,original,'darwin').PYTORCH_ENABLE_MPS_FALLBACK,'1');
+ assert.equal(workerEnvironment({fallback:false},true,original,'darwin').PYTORCH_ENABLE_MPS_FALLBACK,'0');
+ assert.equal(original.PYTORCH_ENABLE_MPS_FALLBACK,'0');
+ assert.equal(workerEnvironment({},true,{},'win32').PYTORCH_ENABLE_MPS_FALLBACK,undefined);
+});

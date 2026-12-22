@@ -15,6 +15,9 @@ function findShared(config={},env=process.env,platform=process.platform) {
 }
 function workerEnvironment(config={},offline=true,env=process.env,platform=process.platform){
  const result={...env,PYTHONUTF8:'1',PYTHONUNBUFFERED:'1',HF_HUB_DISABLE_XET:'1'};
+ // Enable PyTorch's per-operator fallback before importing Torch. This may retain
+ // GPU acceleration for supported operations instead of restarting the entire job.
+ if(platform==='darwin')result.PYTORCH_ENABLE_MPS_FALLBACK=config.fallback===false?'0':'1';
  if(offline)Object.assign(result,{HF_HUB_OFFLINE:'1',TRANSFORMERS_OFFLINE:'1',HF_DATASETS_OFFLINE:'1'});
  else for(const k of ['HF_HUB_OFFLINE','TRANSFORMERS_OFFLINE','HF_DATASETS_OFFLINE'])delete result[k];
  const dir=findShared(config,env,platform);

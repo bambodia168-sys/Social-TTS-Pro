@@ -225,14 +225,70 @@ def runtime_health(engine):
             raise ValueError("English pronunciation resources are missing. Repair Kokoro.")
         # Load actual spaCy resources, not merely package metadata.
         spacy.load("en_core_web_sm")
-    return dict(torch=torch.__version__,python=platform.python_version(),architecture=platform.machine(),
+    health=dict(torch=torch.__version__,python=platform.python_version(),architecture=platform.machine(),
                 mps=bool(torch.backends.mps.is_available()),cuda=bool(torch.cuda.is_available()))
+    # A small real tensor operation detects accelerator initialization failures
+    # before the large model is allocated. This is not an inference benchmark.
+    if engine=="vox":
+        for device in ("cuda","mps"):
+            if not health[device]:continue
+            try:
+                with torch.inference_mode():
+                    x=torch.ones((8,8),device=device,dtype=torch.float32)
+                    result=(x@x).sum().item()
+                if result!=512:raise RuntimeError("Unexpected device test result")
+                health[device+"Probe"]=True
+            except Exception as exc:
+                health[device+"Probe"]=False
+                health[device+"ProbeError"]=(str(exc).splitlines() or [type(exc).__name__])[0][:240]
+    return health
+
+def usable_device(device,health):
+    return bool(health.get(device)) and health.get(device+"Probe") is not False
 
 def select_device(requested, health, fallback):
-    if requested=="auto": return "cuda" if health["cuda"] else "mps" if health["mps"] else "cpu"
-    if requested=="cpu" or health.get(requested,False): return requested
+    if requested=="auto": return "cuda" if usable_device("cuda",health) else "mps" if usable_device("mps",health) else "cpu"
+    if requested=="cpu" or usable_device(requested,health): return requested
     if fallback: return "cpu"
     raise ValueError("Selected compute device is unavailable. Select CPU or enable fallback.")
+
+def device_reason(requested, chosen, health, engine):
+    if engine=="kokoro": return "Kokoro uses CPU in this build."
+    if requested=="cpu": return "CPU explicitly selected in Studio or recovery."
+    if chosen=="cpu":
+        failed=[name.upper()+": "+health.get(name+"ProbeError","device test failed") for name in ("cuda","mps") if health.get(name+"Probe") is False and requested in ("auto",name)]
+        if failed:return "Accelerator test failed; CPU selected. "+"; ".join(failed)
+        return "No usable accelerator detected." if requested=="auto" else f"Requested {requested.upper()} is unavailable; CPU fallback enabled."
+    return f"{chosen.upper()} selected" + (" automatically." if requested=="auto" else " explicitly.")
+
+def checkpoint_signature(d,reference):
+    signature={k:d.get(k) for k in ("engine","language","voice","style","emotion","tone","quality","consistency","pause","speed")}
+    signature["reference"]=digest(reference) if reference else None
+    return signature
+
+def assemble_if_complete(d,target,chunks):
+    """Fast path for a render interrupted after all segment commits, before export.
+    No model imports or loading are needed; the existing plan signature still binds
+    script, weights, output rate and all voice settings.
+    """
+    if not d.get("checkpointDir"): return False
+    if __package__: from .checkpoint import Checkpoint,valid_wav
+    else: from checkpoint import Checkpoint,valid_wav
+    plan_path=Path(d["checkpointDir"])/"plan.json"
+    if not plan_path.is_file():return False
+    plan=json.loads(plan_path.read_text(encoding="utf-8"))
+    rate=plan.get("sampleRate")
+    if not isinstance(rate,int) or not 8000<=rate<=192000:return False
+    reference=Path(d["voiceReference"]) if d.get("voiceReference") else None
+    anchor=Path(d["voiceAnchor"]) if d.get("voiceAnchor") else None
+    revision=json.loads((target/".social-model.json").read_text(encoding="utf-8")).get("revision")
+    cp=Checkpoint(d["checkpointDir"],chunks,rate,checkpoint_signature(d,reference),revision)
+    if not cp.part(len(chunks)-1).is_file() or cp.completed()!=len(chunks):return False
+    if anchor and not valid_wav(anchor,rate):return False
+    report("progress",stage="encode",message="All segments saved · assembling without reloading the model",percent=96,completed=len(chunks),sentences=len(chunks),audioSeconds=round(cp.duration(len(chunks)),1))
+    cp.assemble(d["output"],float(d["pause"]))
+    report("complete",sample_rate=rate,device="saved segments",voiceReference=bool(reference or anchor),voiceAnchor=bool(anchor))
+    return True
 
 def cached_engine(engine, target, device):
     revision=json.loads((target/".social-model.json").read_text(encoding="utf-8")).get("revision")
@@ -245,6 +301,8 @@ def cached_engine(engine, target, device):
     if engine=="vox":
         from voxcpm import VoxCPM
         model=VoxCPM.from_pretrained(str(target),load_denoiser=False,local_files_only=True,optimize=False,device=device)
+        actual=str(getattr(model.tts_model,"device",device)).split(":")[0]
+        if actual!=device:raise RuntimeError(f"Requested {device} but model loaded on {actual}; device type mismatch.")
         rate=int(model.tts_model.sample_rate)
     else:
         from kokoro import KModel,KPipeline
@@ -260,6 +318,9 @@ def synthesize(d):
     target=verify(d["models"],engine)
     os.environ["HF_HUB_OFFLINE"]="1"
     os.environ["TRANSFORMERS_OFFLINE"]="1"
+    chunks=segments(text)
+    if not chunks: raise ValueError("No speech text.")
+    if assemble_if_complete(d,target,chunks):return
     import numpy as np
     import soundfile as sf
     import torch
@@ -267,10 +328,14 @@ def synthesize(d):
     if not health or _CACHE.get("health_engine")!=engine:
         report("progress",stage="health",message="Checking speech runtime")
         health=runtime_health(engine)
-    device=select_device(d.get("device","auto"),health,d.get("fallback",True)) if engine=="vox" else "cpu"
-    if d.get("device","auto")=="auto" and device!="cpu" and _CACHE.get("failed_device")==device and d.get("fallback",True):device="cpu"
-    chunks=segments(text)
-    if not chunks: raise ValueError("No speech text.")
+    requested=d.get("device","auto")
+    report("progress",stage="health",message="Runtime imports verified",health=health)
+    device=select_device(requested,health,d.get("fallback",True)) if engine=="vox" else "cpu"
+    reason=device_reason(requested,device,health,engine)
+    if requested=="auto" and device!="cpu" and _CACHE.get("failed_device")==device and d.get("fallback",True):
+        reason=f"{device.upper()} failed in this loaded session: "+_CACHE.get("failed_reason","Unknown accelerator error")
+        device="cpu"
+    report("progress",stage="load",message=f"Preparing {device.upper()} speech model",device=device,deviceReason=reason,requestedDevice=requested,health=health)
     try:
         generate_audio(d,engine,target,device,health,chunks,np,sf,torch)
     except Exception as exc:
@@ -281,9 +346,11 @@ def synthesize(d):
             if device=="mps": torch.mps.empty_cache()
             if device=="cuda": torch.cuda.empty_cache()
         except Exception:pass
-        report("progress",stage="load",message="Accelerator unavailable for this job; retrying on CPU")
+        failure=(str(exc).splitlines() or [type(exc).__name__])[0][:300]
+        report("progress",stage="load",message=f"{device.upper()} failed; resuming saved segments on CPU",device="cpu",deviceReason=f"{device.upper()} fallback: {failure}",requestedDevice=requested,health=health)
         generate_audio(d,engine,target,"cpu",health,chunks,np,sf,torch)
         _CACHE["failed_device"]=device
+        _CACHE["failed_reason"]=failure
 
 def generate_audio(d,engine,target,device,health,chunks,np,sf,torch):
     model,rate=cached_engine(engine,target,device)
@@ -299,15 +366,17 @@ def generate_audio(d,engine,target,device,health,chunks,np,sf,torch):
     anchor=Path(d["voiceAnchor"]) if locked and d.get("voiceAnchor") else None
     if reference and not reference.is_file():raise ValueError("Saved voice reference is missing.")
     import tempfile
-    start=time.monotonic()
     cache={}
     with tempfile.TemporaryDirectory(prefix="social-voice-") as temp:
         anchor_path=anchor or Path(temp)/"anchor.wav"
         revision=json.loads((target/".social-model.json").read_text(encoding="utf-8")).get("revision") if (target/".social-model.json").exists() else None
-        signature={k:d.get(k) for k in ("engine","language","voice","style","emotion","tone","quality","consistency","pause","speed")}
-        signature["reference"]=digest(reference) if reference else None
-        cp=Checkpoint(d.get("checkpointDir") or Path(temp)/"checkpoints",chunks,rate,signature,revision)
+        cp=Checkpoint(d.get("checkpointDir") or Path(temp)/"checkpoints",chunks,rate,checkpoint_signature(d,reference),revision)
         completed=cp.completed()
+        saved_seconds=cp.duration(completed)
+        initial_seconds=saved_seconds
+        completed_chars=0
+        remaining_chars=sum(map(len,chunks[completed:]))
+        start=time.monotonic() # exclude model load and checkpoint scan from actual render rate
         if locked and not reference and valid_wav(anchor_path,rate):reference=anchor_path
         if locked and not reference and completed:
             for i in range(completed):
@@ -325,11 +394,12 @@ def generate_audio(d,engine,target,device,health,chunks,np,sf,torch):
                 parts=[a.detach().cpu().numpy() for _,_,a in model(s,voice=voice,speed=1.0) if a is not None]
                 return np.concatenate(parts) if parts else np.empty(0,dtype=np.float32)
         if completed:
-            report("progress",stage="synthesis",message=f"Resuming from {completed} saved segments.",percent=round(completed*95/len(chunks)),completed=completed,sentences=len(chunks),device=device)
+            report("progress",stage="synthesis",message=f"Resuming from {completed} saved segments.",percent=round(completed*95/len(chunks)),completed=completed,sentences=len(chunks),device=device,audioSeconds=round(saved_seconds,1))
         for i in range(completed,len(chunks)):
             report("progress",stage="synthesis",message=f"Rendering segment {i+1} / {len(chunks)} · {device.upper()}",percent=round(i*95/len(chunks)),completed=i,sentences=len(chunks),device=device)
             def retry(error):
                 report("progress",stage="synthesis",message=f"Segment {i+1} / {len(chunks)} · retrying: {error}",percent=round(i*95/len(chunks)),completed=i,sentences=len(chunks),device=device)
+            segment_start=time.monotonic()
             try:audio=generate_checked(lambda attempt:generate(chunks[i],attempt),rate,retry)
             except ValueError as exc:raise ValueError(f"Segment {i+1}: {exc}") from exc
             if locked and reference is None:
@@ -337,7 +407,13 @@ def generate_audio(d,engine,target,device,health,chunks,np,sf,torch):
                 if clip is not None:
                     atomic_audio(sf,anchor_path,clip,rate);reference=anchor_path
             cp.save(i,sf,audio)
-            report("progress",stage="synthesis",message=f"Saved segment {i+1} / {len(chunks)} · {device.upper()}"+(" · Voice locked" if reference else ""),percent=round((i+1)*95/len(chunks)),completed=i+1,sentences=len(chunks),device=device,etaSeconds=round((time.monotonic()-start)*(len(chunks)-i-1)/max(1,i+1-completed)))
+            now=time.monotonic()
+            saved_seconds+=len(audio)/rate
+            completed_chars+=len(chunks[i])
+            elapsed=max(.001,now-start)
+            # Estimate from character-weighted throughput of this device/run only.
+            remaining_chars-=len(chunks[i])
+            report("progress",stage="synthesis",message=f"Saved segment {i+1} / {len(chunks)} · {device.upper()}"+(" · Voice locked" if reference else ""),percent=round((i+1)*95/len(chunks)),completed=i+1,sentences=len(chunks),device=device,audioSeconds=round(saved_seconds,1),renderRate=round((saved_seconds-initial_seconds)/elapsed,3),segmentSeconds=round(now-segment_start,1),etaSeconds=round(elapsed*remaining_chars/max(1,completed_chars)))
         cp.assemble(d["output"],float(d["pause"]))
     report("complete",sample_rate=rate,device=device,health=health,voiceReference=bool(reference),voiceAnchor=bool(anchor and anchor.is_file()))
 

@@ -75,7 +75,7 @@ def vox_kwargs(data, sentence, reference=None):
     labels.extend(["clear articulation", "natural pronunciation", "steady delivery", "clean studio recording"])
     kwargs = dict(text=f"({', '.join(labels)}){sentence}", cfg_value=2.0,
                   inference_timesteps=QUALITY_STEPS[data.get("quality", "Studio")],
-                  normalize=False, retry_badcase=True)
+                  normalize=False, retry_badcase=True, max_len=4096)
     if reference:
         kwargs["reference_wav_path"] = str(reference)
     return kwargs
@@ -104,7 +104,7 @@ def generate_with_reference_cache(model, kwargs, cache):
         if cache.get("reference")!=reference:
             cache["features"]=tts.build_prompt_cache(reference_wav_path=reference)
             cache["reference"]=reference
-        wav,_,_=tts.generate_with_prompt_cache(target_text=re.sub(r"\s+"," ",kwargs["text"]),prompt_cache=cache["features"],cfg_value=kwargs["cfg_value"],inference_timesteps=kwargs["inference_timesteps"],retry_badcase=kwargs["retry_badcase"])
+        wav,_,_=tts.generate_with_prompt_cache(target_text=re.sub(r"\s+"," ",kwargs["text"]),prompt_cache=cache["features"],cfg_value=kwargs["cfg_value"],inference_timesteps=kwargs["inference_timesteps"],retry_badcase=kwargs["retry_badcase"],max_len=kwargs["max_len"])
         return wav.squeeze(0).cpu().numpy()
     except (TypeError,AttributeError,NotImplementedError):
         cache.clear();cache["disabled"]=True

@@ -16,12 +16,12 @@ let win,root,history,jobs,tray=null,quitting=false,previewTemp=null,lastHistoryI
 if(!smokeMode&&!app.requestSingleInstanceLock()){app.quit();}
 app.on('second-instance',()=>{if(win&&!win.isDestroyed()){win.show();win.focus();}});
 app.on('activate',()=>{if(win&&!win.isDestroyed())win.show();});
-const healthy=new Map(), failures=new Map(), recentLogs=[];
+const healthy=new Map(), failures=new Map(), computeStatus=new Map(), recentLogs=[];
 function read(file,fallback){try{return JSON.parse(fs.readFileSync(path.join(root,file),'utf8'));}catch{return fallback;}}
 function log(line){const text=String(line||'').trim();if(!text)return;recentLogs.push(text.slice(-10000));while(recentLogs.length>100)recentLogs.shift();}
 function closeSession(){if(session){session.worker.close();session=null;}}
 function markHealth(e,value){healthy.set(e,value);failures.delete(e);}
-function markFailure(e,error){healthy.delete(e);failures.set(e,concise(error));log(error);}
+function markFailure(e,error){healthy.delete(e);computeStatus.delete(e);failures.set(e,concise(error));log(error);}
 function updateSettings(changes){closeSession();settings=cleanSettings(changes,settings);atomicWrite(path.join(root,'settings.json'),settings);return settings;}
 function pickRuntimeData(){let freeBytes=null;try{const st=fs.statfsSync(root);freeBytes=st.bavail*st.bsize;}catch{}return {root,models:modelRoot(),ffmpeg:findShared(settings),platform:process.platform,architecture:process.arch,version:app.getVersion(),freeBytes};}
 const worker=()=>path.join(app.isPackaged?process.resourcesPath:path.join(__dirname,'..'),'runtime','worker.py');
@@ -45,7 +45,7 @@ const python=e=>path.join(runtimeRoot(e),process.platform==='win32'?'Scripts/pyt
 const ffmpeg=()=>require('ffmpeg-static').replace('app.asar','app.asar.unpacked');
 const engineCheck=e=>{if(!['vox','kokoro'].includes(e)) throw Error('Unknown engine'); return e;};
 function status(){
- return ENGINES.map(engine=>({engine,runtime:fs.existsSync(python(engine)),model:fs.existsSync(path.join(modelRoot(),engine,'.social-model.json')),health:healthy.get(engine)||null,error:failures.get(engine)||null}));
+ return ENGINES.map(engine=>({engine,runtime:fs.existsSync(python(engine)),model:fs.existsSync(path.join(modelRoot(),engine,'.social-model.json')),health:healthy.get(engine)||null,error:failures.get(engine)||null,compute:computeStatus.get(engine)||null}));
 }
 function emit(data){if(win&&!win.isDestroyed())win.webContents.send('studio:progress',data);}
 async function exclusive(fn){
@@ -115,7 +115,10 @@ app.whenReady().then(()=>{
   const url=new URL(request.url);let file;
   try{
    if(url.hostname==='preview'&&url.pathname==='/audio.wav')file=lastAudio;
-   else if(url.hostname==='history'&&url.pathname.endsWith('.wav')){
+   else if(url.hostname==='segment'){
+    const match=/^\/([0-9a-f-]{36})\/(\d{1,6})\.wav$/.exec(url.pathname);
+    if(match&&isHistoryId(match[1]))file=jobs.segment(match[1],Number(match[2])).file;
+   }else if(url.hostname==='history'&&url.pathname.endsWith('.wav')){
     const id=url.pathname.slice(1,-4);if(isHistoryId(id))file=history.audio(id);
    }
   }catch{}
@@ -165,6 +168,10 @@ app.whenReady().then(()=>{
  handle('setTheme',theme=>{if(!['dark','light'].includes(theme))throw Error('Invalid appearance.');settings={...settings,theme};nativeTheme.themeSource=theme;atomicWrite(path.join(root,'settings.json'),settings);return theme;});
  function pendingJobs(){return jobs.list().filter(j=>{try{if(history.get(j.id).hasAudio){if(!active)try{jobs.delete(j.id);}catch{}return false;}return true;}catch{return true;}});}
  handle('pendingJobs',pendingJobs);
+ handle('jobSegment',(id,index)=>{
+  const segment=jobs.segment(id,index);
+  return {url:'studio-audio://segment/'+id+'/'+index+'.wav',duration:segment.duration};
+ });
  handle('discardJob',async id=>{
   if(active)throw Error('Pause the active conversion first.');
   jobs.get(id);const confirm=await dialog.showMessageBox(win,{type:'warning',buttons:['Keep conversion','Discard conversion'],defaultId:0,cancelId:0,message:'Discard this unfinished conversion?',detail:'Completed segments saved for this conversion will be removed. History, exported audio and models remain unchanged.'});
@@ -229,7 +236,11 @@ app.whenReady().then(()=>{
   try{
    if(!session||session.worker.dead||session.engine!==e){closeSession();session={engine:e,worker:new SpeechSession(python(e),['-u',worker(),'serve'],workerEnvironment(settings,true),log)};}
    job.session=session.worker;job.proc=session.worker.proc;
-   const result=await session.worker.request({...d,engine:e,models:modelRoot(),output:raw,device,fallback:settings.fallback,checkpointDir:path.join(dir,'checkpoints'),voiceReference:reference,voiceAnchor:locked&&!reference?anchor:null},event=>emit({...event,engine:e,jobId:record.id}));
+   const result=await session.worker.request({...d,engine:e,models:modelRoot(),output:raw,device,fallback:settings.fallback,checkpointDir:path.join(dir,'checkpoints'),voiceReference:reference,voiceAnchor:locked&&!reference?anchor:null},event=>{
+    if(event.health)markHealth(e,event.health);
+    if(event.deviceReason){computeStatus.set(e,{device:event.device,reason:event.deviceReason});log('Compute: '+event.deviceReason);}
+    emit({...event,engine:e,jobId:record.id});
+   });
    job.session=null;
    if(job.cancelled)throw Error('Paused');
    if(result.health)markHealth(e,result.health);
@@ -258,8 +269,9 @@ app.whenReady().then(()=>{
   }finally{job.session=null;}
  }
  handle('generate',d=>exclusive((call,job)=>generateSpeech(call,d,job).then(({file,...result})=>result)));
- handle('resumeJob',id=>exclusive((call,job)=>{
+ handle('resumeJob',(id,device)=>exclusive((call,job)=>{
   try{const entry=history.get(id);if(entry.hasAudio){setPreview(history.audio(id),entry.hasReference?{voice:entry.data.voice,anchor:history.reference(id)}:null,id);return {historyId:id,url:previewUrl(),data:entry.data};}}catch{}
+  if(device!==undefined)jobs.setDevice(id,device);
   return generateSpeech(call,null,job,'studio',id).then(({file,...result})=>result);
  }));
  handle('batch',entries=>exclusive(async(call,job)=>{
@@ -346,7 +358,14 @@ app.whenReady().then(()=>{
       if($('quality').value!=='Studio'||$('consistency').value!=='Locked')throw Error('Voice quality defaults missing');
       const profiles=await window.studio.voiceProfiles();if(!profiles.ok||profiles.value.saved.length!==0)throw Error('Voice profile state invalid');
       await wait(()=>$('themeLabel').textContent==='Light mode'&&!$('recoveryPanel').hidden);
-      const recovery=await window.studio.pendingJobs();if(!recovery.ok||recovery.value[0].completed!==1||recovery.value[0].total!==3)throw Error('Checkpoint recovery failed');
+      const recovery=await window.studio.pendingJobs();if(!recovery.ok||recovery.value[0].completed!==1||recovery.value[0].total!==3||recovery.value[0].audioSeconds!==1)throw Error('Checkpoint recovery failed');
+      if($('device').value!=='auto'||!$('computeHint').textContent.includes('Check hardware'))throw Error('Compute mode not visible');
+      const invalid=await window.studio.jobSegment(recovery.value[0].id,1);if(invalid.ok)throw Error('Unfinished segment exposed');
+      const segment=await window.studio.jobSegment(recovery.value[0].id,0);if(!segment.ok||segment.value.duration!==1)throw Error('Saved segment preview missing');
+      document.querySelector('.recovery-actions button[title="Play the latest saved segment"]').click();
+      await wait(()=>!$('segmentPreview').hidden&&Number.isFinite($('segmentAudio').duration)&&$('segmentAudio').duration>0);
+      await wait(()=>!document.querySelector('[data-player=segmentAudio] .player-play').disabled);
+      $('closeSegment').click();if(!$('segmentPreview').hidden)throw Error('Segment player close failed');
       $('themeToggle').click();await wait(()=>document.documentElement.dataset.theme==='light');
       const theme=await window.studio.settings();if(!theme.ok||theme.value.theme!=='light')throw Error('Theme persistence failed');
       $('themeToggle').click();await wait(()=>document.documentElement.dataset.theme==='dark');

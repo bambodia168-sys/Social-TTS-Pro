@@ -31,3 +31,14 @@
 .task-panel progress:not(:indeterminate)::-webkit-progress-value{background-size:200% 100%;animation:progress-flow 3.5s ease-in-out infinite}
 @keyframes progress-flow{0%,100%{background-position:0% 50%}50%{background-position:100% 50%}}
 @media(prefers-reduced-motion:reduce){.task-panel progress:not(:indeterminate)::-webkit-progress-value{animation:none}}
+
+/* Compute visibility and durable segment monitoring */
+.compute-summary{margin:-6px 0 16px}.compute-summary p{margin:0 0 6px;line-height:1.5}.compute-summary button{font-size:11px;padding:6px 9px}.compute-summary svg{width:14px;height:14px}
+.compute-reason{border-left:2px solid var(--accent);padding-left:9px;margin-top:9px!important;color:var(--text)}.compute-reason[hidden]{display:none}
+.render-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px 14px;padding:10px 0 4px;border-top:1px solid var(--line);margin-top:10px}.render-metrics small,.segment-preview-heading p{display:block;color:var(--dim);font-size:11px;margin:0 0 4px}.render-metrics strong{font-size:13px;font-variant-numeric:tabular-nums}
+.segment-action{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px;font-size:11px;color:var(--dim);flex-wrap:wrap}.segment-action button{font-size:12px;padding:6px 10px}.segment-action svg{width:15px;height:15px}.task-panel:not(.is-render) .render-metrics,.task-panel:not(.is-render) .segment-action{display:none}
+.rendering-active progress{box-shadow:0 0 0 1px color-mix(in srgb,var(--accent) 25%,transparent)}.rendering-active progress::-webkit-progress-bar{background:linear-gradient(100deg,var(--line) 25%,color-mix(in srgb,var(--line) 78%,var(--accent)) 48%,var(--line) 75%);background-size:250% 100%;animation:progress-sweep 2.4s linear infinite}
+.segment-preview{flex:1 1 100%;min-width:0;display:flex;flex-direction:column;gap:9px;background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:12px 15px}.segment-preview[hidden]{display:none!important}.segment-preview-heading{display:flex;align-items:center;justify-content:space-between;gap:10px}.segment-preview-heading button{font-size:12px;padding:5px 9px}.segment-preview .premium-player{max-width:none;min-width:0}
+.recovery-row{flex-wrap:wrap}.recovery-actions{flex-wrap:wrap;justify-content:flex-end}.recovery-actions select{max-width:170px;font-size:11px;padding:7px 8px}
+@media(max-width:1000px){.render-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.recovery-text{flex-basis:100%}.recovery-actions{justify-content:flex-start}.recovery-panel{max-height:230px}}
+@media(prefers-reduced-motion:reduce){.rendering-active progress::-webkit-progress-bar{animation:none}}
