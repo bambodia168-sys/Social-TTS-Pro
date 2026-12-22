@@ -33,13 +33,13 @@ function findPython(env=process.env,platform=process.platform){
  return {command:known.find(p=>fs.existsSync(p))||'python3.11',args:[]};
 }
 const VOICES=['Natural','Woman','Man','Child','Senior','Narrator','Lead Character','Supporting Character'];
-const DEFAULTS={engine:'vox',language:'auto',voice:'Natural',quality:'Studio',consistency:'Locked',style:'News Reader',emotion:'Neutral',tone:'Natural',speed:1,pause:.25,device:'cpu',format:'wav',fallback:true,keepWarm:true,ffmpegDir:''};
+const DEFAULTS={engine:'vox',language:'auto',voice:'Natural',quality:'Studio',consistency:'Locked',style:'News Reader',emotion:'Neutral',tone:'Natural',speed:1,pause:.25,device:'auto',format:'wav',theme:'dark',background:true,fallback:true,keepWarm:true,ffmpegDir:''};
 function cleanSettings(value={},prev=DEFAULTS){
  const out={...DEFAULTS,...prev};
- const choices={engine:ENGINES,language:['auto','mixed','km','en','zh'],voice:VOICES,quality:['Fast','Studio','Maximum'],consistency:['Locked','Flexible'],style:['News Reader','Conversational','Professional','Educational','Storytelling','Documentary','Announcement'],emotion:['Neutral','Happy','Sad','Serious','Excited','Angry','Whispering'],tone:['Natural','High Pitch','Low Pitch'],device:['auto','cpu','cuda','mps'],format:['wav','mp3']};
+ const choices={engine:ENGINES,language:['auto','mixed','km','en','zh'],voice:VOICES,quality:['Fast','Studio','Maximum'],consistency:['Locked','Flexible'],style:['News Reader','Conversational','Professional','Educational','Storytelling','Documentary','Announcement'],emotion:['Neutral','Happy','Sad','Serious','Excited','Angry','Whispering'],tone:['Natural','High Pitch','Low Pitch'],device:['auto','cpu','cuda','mps'],format:['wav','mp3'],theme:['dark','light']};
  for(const [key,allowed] of Object.entries(choices))if(allowed.includes(value[key]))out[key]=value[key];
  for(const [key,min,max] of [['speed',.65,1.5],['pause',0,2]])if(Number.isFinite(value[key])&&value[key]>=min&&value[key]<=max)out[key]=value[key];
- for(const k of ['fallback','keepWarm'])if(typeof value[k]==='boolean')out[k]=value[k];
+ for(const k of ['fallback','keepWarm','background'])if(typeof value[k]==='boolean')out[k]=value[k];
  return out; // shared library path is assigned only via native folder selection
 }
 function concise(error){const text=String(error||'Operation failed.');if(/torch\.jit|JIT script/i.test(text))return 'Incompatible PyTorch runtime. Use Repair runtime in Models.';if(/libtorchcodec|libavutil|FFmpeg shared/i.test(text))return 'TorchCodec cannot load FFmpeg shared libraries. Configure FFmpeg 7 in Settings, then check runtime.';return text.split(/\r?\n/).find(l=>l.trim())?.slice(0,230)||'Operation failed. Check diagnostics.';}

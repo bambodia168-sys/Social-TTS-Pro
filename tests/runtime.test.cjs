@@ -37,3 +37,13 @@ test('session cancel rejects pending work',async()=>{
 });
 
 test('voice quality and consistency defaults are validated and persist',()=>{assert.equal(cleanSettings({}).quality,'Studio');assert.equal(cleanSettings({}).consistency,'Locked');assert.equal(cleanSettings({quality:'Maximum'}).quality,'Maximum');assert.equal(cleanSettings({consistency:'Flexible'}).consistency,'Flexible');assert.equal(cleanSettings({quality:'bad'}).quality,'Studio');});
+test('long-running worker request has no total timeout and accepts heartbeats',async()=>{
+ const session=new SpeechSession(process.execPath,['-e',"const r=require('node:readline').createInterface({input:process.stdin});r.on('line',()=>{console.log(JSON.stringify({kind:'heartbeat'}));setTimeout(()=>console.log(JSON.stringify({kind:'complete'})),20);})"],process.env);
+ try{let beat=0;const pending=session.request({},e=>{if(e.kind==='heartbeat')beat++;});assert.equal(Object.hasOwn(session.pending,'timeout'),false);await pending;assert.equal(beat,1);}
+ finally{session.close();}
+});
+test('new defaults prefer acceleration, theme and background persist without lowering quality',()=>{
+ const s=cleanSettings({theme:'light',background:false});
+ assert.equal(s.device,'auto');assert.equal(s.quality,'Studio');assert.equal(s.theme,'light');assert.equal(s.background,false);
+ assert.equal(cleanSettings({device:'cpu'}).device,'cpu');
+});

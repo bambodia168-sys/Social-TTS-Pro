@@ -14,21 +14,21 @@ class SpeechSession {
  line(line){
   let e;try{e=JSON.parse(line);}catch{this.onLog(line);return;}
   const p=this.pending;if(!p){this.onLog(line);return;}
-  if(e.kind==='progress'){p.onProgress(e);return;}
-  if(e.kind==='error'){this.pending=null;clearTimeout(p.timeout);this.onLog(e.detail||e.message);const error=Error(e.message);error.detail=e.detail;p.reject(error);return;}
-  if(e.kind==='complete'){this.pending=null;clearTimeout(p.timeout);p.resolve(e);}
+  if(e.kind==='progress'||e.kind==='heartbeat'){p.onProgress(e);return;}
+  if(e.kind==='error'){this.pending=null;this.onLog(e.detail||e.message);const error=Error(e.message);error.detail=e.detail;p.reject(error);return;}
+  if(e.kind==='complete'){this.pending=null;p.resolve(e);}
  }
  request(data,onProgress=()=>{}){
   if(this.dead||this.pending)return Promise.reject(Error('Speech runtime is unavailable or busy.'));
   clearTimeout(this.timer);
   return new Promise((resolve,reject)=>{
-   const timeout=setTimeout(()=>{this.fail(Error('Speech generation timed out.'));},45*60*1000);
-   this.pending={resolve,reject,onProgress,timeout};
+   // Long local synthesis has no total wall-clock deadline. Process exits and explicit cancellation reject.
+   this.pending={resolve,reject,onProgress};
    this.proc.stdin.write(JSON.stringify(data)+'\n',e=>{if(e)this.fail(e);});
   });
  }
  idle(ms=300000){clearTimeout(this.timer);this.timer=setTimeout(()=>this.close(),ms);this.timer.unref();}
- fail(error){if(this.dead)return;this.dead=true;clearTimeout(this.timer);if(this.pending){const p=this.pending;this.pending=null;clearTimeout(p.timeout);p.reject(error);}if(this.proc.exitCode===null)this.proc.kill();}
+ fail(error){if(this.dead)return;this.dead=true;clearTimeout(this.timer);if(this.pending){const p=this.pending;this.pending=null;p.reject(error);}if(this.proc.exitCode===null)this.proc.kill();}
  close(){this.fail(Error('Speech runtime stopped.'));}
 }
 module.exports={SpeechSession};

@@ -6,10 +6,10 @@
 
 Social TTS Pro converts Khmer, English, Chinese, and mixed-language scripts into narration for news, education, videos, audiobooks, and character dialogue without paid speech APIs.
 
-**Status:** v0.1.3 — persistent voice history candidate; production multilingual synthesis and signing verification remain release gates. See [implementation status](docs/IMPLEMENTATION_STATUS.md).
+**Status:** v0.1.4 — long-form conversion and recovery candidate; production multilingual synthesis and signing verification remain release gates. See [implementation status](docs/IMPLEMENTATION_STATUS.md).
 
 ## Product metadata
-- Version: 0.1.3 (development candidate)
+- Version: 0.1.4 (development candidate)
 - Author: Ton Samith
 - Website: https://tonsamith.com
 - Target: Windows x64 and macOS Apple Silicon; Intel macOS shell builds are provided for development, but the pinned Intel speech runtime is not supported yet
@@ -60,3 +60,8 @@ In Studio choose VoxCPM2, the character preset, **Locked**, and **Studio** quali
 
 ### Recording history (v0.1.3)
 Every successful new Studio generation and Queue synthesis is saved automatically in **History**. Search its recording name or script preview, replay the original WAV, rename it, inspect the original script and settings, restore it to Studio, or export WAV/MP3. With VoxCPM2 Locked mode, the usable reference sample is archived independently with each recording; **Use this voice** applies that reference to new text without replacing the text or overwriting a preset. Audio-only entries (including Kokoro and Flexible synthesis) still allow playback, settings restoration and export. A history entry can be deleted after confirmation; exported files and existing preset profiles are not deleted. History is local and uses disk space; recordings are not automatically purged. Earlier exported files are unchanged, but v0.1.2 and older did not persist a complete generation journal, so previous recordings are not reconstructed automatically. A failed history write leaves the completed preview available for explicit export.
+
+
+### Long-form conversion and recovery (v0.1.4)
+The fixed 45-minute synthesis deadline is removed. Long scripts are rendered in segments at sentence and safe clause boundaries, with an immutable job manifest and atomically published PCM WAV checkpoints. The progress panel shows completed segments and the worker heartbeat, not guessed inference percentages. Pause preserves completed segments. Reopen Studio and choose **Resume** under unfinished conversions; the last incomplete segment is rendered again. A closed window can continue in the background (enabled by default); reopen from the tray or Dock, or choose Pause and quit. A fully powered-off computer cannot synthesize. Existing v0.1.3 failures cannot be reconstructed as they had no durable segment journal. Resume is explicit and does not replace your current draft.
+New defaults select Auto (CUDA, then MPS, then CPU), keeping Studio 20 steps. Explicit existing CPU selections are preserved; choose Auto to try hardware acceleration. Reference features are cached within a conversion when supported by the installed VoxCPM2 API. CPU fallback retains saved segments. Actual inference performance and voice quality require hardware A/B measurement. The new player provides play/pause, ten-second seek controls, timeline and volume; light/dark appearance is saved locally.

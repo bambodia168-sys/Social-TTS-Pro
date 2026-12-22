@@ -1,5 +1,6 @@
 """Voice conditioning and conservative, model-independent speech signal checks."""
 import numpy as np
+import re
 
 QUALITY_STEPS = {"Fast": 10, "Studio": 20, "Maximum": 28}
 ROLES = {
@@ -89,3 +90,22 @@ def generate_checked(generate, rate, on_retry=lambda error: None):
             if attempt:
                 raise
             on_retry(error)
+
+def generate_with_reference_cache(model, kwargs, cache):
+    """Use the model's public prompt-cache methods when exposed by the pinned runtime.
+    Preserve guidance, diffusion steps and retry semantics; fall back to the wrapper
+    if the API is not supported. Cache lifetime is one generation/device.
+    """
+    reference=kwargs.get("reference_wav_path")
+    tts=getattr(model,"tts_model",None)
+    if not reference or not callable(getattr(tts,"build_prompt_cache",None)) or not callable(getattr(tts,"generate_with_prompt_cache",None)) or cache.get("disabled"):
+        return model.generate(**kwargs)
+    try:
+        if cache.get("reference")!=reference:
+            cache["features"]=tts.build_prompt_cache(reference_wav_path=reference)
+            cache["reference"]=reference
+        wav,_,_=tts.generate_with_prompt_cache(target_text=re.sub(r"\s+"," ",kwargs["text"]),prompt_cache=cache["features"],cfg_value=kwargs["cfg_value"],inference_timesteps=kwargs["inference_timesteps"],retry_badcase=kwargs["retry_badcase"])
+        return wav.squeeze(0).cpu().numpy()
+    except (TypeError,AttributeError,NotImplementedError):
+        cache.clear();cache["disabled"]=True
+        return model.generate(**kwargs)

@@ -19,8 +19,12 @@ function validate(d) {
 function atomicWrite(file,data) {
   fs.mkdirSync(path.dirname(file),{recursive:true});
   const temp=file+'.tmp';
-  fs.writeFileSync(temp,JSON.stringify(data),'utf8'); fs.renameSync(temp,file);
+  const fd=fs.openSync(temp,'w');
+  try{fs.writeFileSync(fd,JSON.stringify(data),'utf8');fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+  fs.renameSync(temp,file);syncDirectory(path.dirname(file));
 }
+function syncDirectory(dir){try{const fd=fs.openSync(dir,'r');try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}}catch{/* directory fsync is platform-dependent */}}
+function syncFile(file){const fd=fs.openSync(file,'r+');try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}}
 function run(command,args,{input,onLine=()=>{},onSpawn=()=>{},env=process.env}={}) {
   return new Promise((resolve,reject)=>{
     const p=spawn(command,args,{windowsHide:true,env,stdio:['pipe','pipe','pipe']});
@@ -32,5 +36,5 @@ function run(command,args,{input,onLine=()=>{},onSpawn=()=>{},env=process.env}={
     p.stdin.on('error',()=>{}); p.stdin.end(input===undefined?'':JSON.stringify(input));
   });
 }
-module.exports={validate,atomicWrite,run};
+module.exports={validate,atomicWrite,syncDirectory,syncFile,run};
 

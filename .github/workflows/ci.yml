@@ -19,7 +19,7 @@ jobs:
           python-version: '3.11'
       - run: python -m pip install numpy
       - run: npm test
-      - run: node --check app/main.cjs && node --check app/preload.cjs && node --check app/renderer.js && node --check app/runtime.cjs && node --check app/session.cjs && node --check app/history.cjs && python -m compileall -q runtime
+      - run: node --check app/main.cjs && node --check app/preload.cjs && node --check app/renderer.js && node --check app/runtime.cjs && node --check app/session.cjs && node --check app/history.cjs && node --check app/jobs.cjs && node --check app/player.js && python -m compileall -q runtime
   runtime-imports-macos-arm64:
     needs: tests
     runs-on: macos-15

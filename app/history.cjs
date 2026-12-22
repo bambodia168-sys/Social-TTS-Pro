@@ -1,6 +1,6 @@
 'use strict';
 const fs=require('node:fs'),path=require('node:path'),{randomUUID}=require('node:crypto');
-const {atomicWrite,validate}=require('./core.cjs');
+const {atomicWrite,validate,syncFile,syncDirectory}=require('./core.cjs');
 const ID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const DATA_KEYS=['text','language','engine','voice','quality','consistency','style','emotion','tone','speed','pause','device','format'];
 const isHistoryId=id=>typeof id==='string'&&ID.test(id);
@@ -28,16 +28,22 @@ class HistoryStore{
  constructor(root){this.root=path.join(root,'history');}
  dir(id){if(!isHistoryId(id))throw Error('Invalid history entry.');return path.join(this.root,id);}
  file(id,name){if(!['entry.json','audio.wav','reference.wav'].includes(name))throw Error('Invalid history file.');return path.join(this.dir(id),name);}
- record(data,audio,reference=null,{source='studio',device=null}={}){
-  const safe=validate(data),id=randomUUID(),meta=waveInfo(audio);
+ record(data,audio,reference=null,{source='studio',device=null,id=randomUUID()}={}){
+  const safe=validate(data),meta=waveInfo(audio);
+  if(!isHistoryId(id))throw Error('Invalid history entry.');
+  if(fs.existsSync(this.dir(id))){
+   const existing=this.get(id);
+   if(existing.data.text===safe.text&&existing.hasAudio)return existing;
+   throw Error('History entry already exists.');
+  }
   const entry={id,title:excerpt(safe.text,72)||'Untitled narration',createdAt:new Date().toISOString(),source:source==='queue'?'queue':'studio',device:device||safe.device||'cpu',...meta,data:Object.fromEntries(DATA_KEYS.filter(k=>safe[k]!==undefined).map(k=>[k,safe[k]]))};
   fs.mkdirSync(this.root,{recursive:true});
   const stage=fs.mkdtempSync(path.join(this.root,'.pending-'));
   try{
-   fs.copyFileSync(audio,path.join(stage,'audio.wav'));
-   if(reference){waveInfo(reference);fs.copyFileSync(reference,path.join(stage,'reference.wav'));}
+   fs.copyFileSync(audio,path.join(stage,'audio.wav'));syncFile(path.join(stage,'audio.wav'));
+   if(reference){waveInfo(reference);fs.copyFileSync(reference,path.join(stage,'reference.wav'));syncFile(path.join(stage,'reference.wav'));}
    atomicWrite(path.join(stage,'entry.json'),entry);
-   fs.renameSync(stage,this.dir(id));
+   fs.renameSync(stage,this.dir(id));syncDirectory(this.root);
   }catch(error){fs.rmSync(stage,{recursive:true,force:true});throw error;}
   return this.get(id);
  }

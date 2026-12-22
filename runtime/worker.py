@@ -47,7 +47,17 @@ def languages(text):
 
 def segments(text):
     # Preserve code switching and Khmer combining marks; split only at sentence/paragraph boundaries.
-    return [s.strip() for s in re.split(r"(?<=[។！？!?])\s*|(?<=\.)\s+|\n+", normalize(text)) if s.strip()]
+    sentences=[s.strip() for s in re.split(r"(?<=[។！？!?])\s*|(?<=\.)\s+|\n+", normalize(text)) if s.strip()]
+    parts=[]
+    for sentence in sentences:
+        while len(sentence)>320:
+            # Prefer a clause boundary; never cut through a word or Khmer combining sequence.
+            boundaries=[m.end() for m in re.finditer(r"[,，;；៖]\s*|\s+",sentence[:320]) if m.end()>=130]
+            if not boundaries:break
+            cut=boundaries[-1]
+            parts.append(sentence[:cut].strip());sentence=sentence[cut:].strip()
+        if sentence:parts.append(sentence)
+    return parts
 
 def validate(data):
     if data.get("quality", "Studio") not in {"Fast", "Studio", "Maximum"} or data.get("consistency", "Locked") not in {"Locked", "Flexible"}:
@@ -257,7 +267,8 @@ def synthesize(d):
     if not health or _CACHE.get("health_engine")!=engine:
         report("progress",stage="health",message="Checking speech runtime")
         health=runtime_health(engine)
-    device=select_device(d.get("device","cpu"),health,d.get("fallback",True)) if engine=="vox" else "cpu"
+    device=select_device(d.get("device","auto"),health,d.get("fallback",True)) if engine=="vox" else "cpu"
+    if d.get("device","auto")=="auto" and device!="cpu" and _CACHE.get("failed_device")==device and d.get("fallback",True):device="cpu"
     chunks=segments(text)
     if not chunks: raise ValueError("No speech text.")
     try:
@@ -266,60 +277,69 @@ def synthesize(d):
         # Do not hide invalid weights, dependency or input failures as GPU fallbacks.
         if device=="cpu" or not d.get("fallback",True) or not re.search(r"mps|cuda|metal|out of memory|backend|not implemented|device type",str(exc),re.I): raise
         _CACHE.clear()
-        if device=="mps": torch.mps.empty_cache()
-        if device=="cuda": torch.cuda.empty_cache()
+        try:
+            if device=="mps": torch.mps.empty_cache()
+            if device=="cuda": torch.cuda.empty_cache()
+        except Exception:pass
         report("progress",stage="load",message="Accelerator unavailable for this job; retrying on CPU")
         generate_audio(d,engine,target,"cpu",health,chunks,np,sf,torch)
+        _CACHE["failed_device"]=device
 
 def generate_audio(d,engine,target,device,health,chunks,np,sf,torch):
     model,rate=cached_engine(engine,target,device)
     _CACHE.update(health=health,health_engine=engine)
     if __package__:
-        from .voice import generate_checked, reference_clip, vox_kwargs
+        from .voice import generate_checked, reference_clip, vox_kwargs, generate_with_reference_cache
+        from .checkpoint import Checkpoint,atomic_audio,valid_wav
     else:
-        from voice import generate_checked, reference_clip, vox_kwargs
-    locked = engine == "vox" and d.get("consistency","Locked") == "Locked"
-    reference = Path(d["voiceReference"]) if locked and d.get("voiceReference") else None
-    anchor = Path(d["voiceAnchor"]) if locked and d.get("voiceAnchor") else None
-    if anchor:
-        anchor.unlink(missing_ok=True)  # reset on accelerator fallback
-    if reference and not reference.is_file():
-        raise ValueError("Saved voice reference is missing. Reset this voice profile.")
-    if engine=="vox":
-        def generate(s, attempt):
-            torch.manual_seed(42 + attempt * 997)
-            with torch.inference_mode():
-                return model.generate(**vox_kwargs(d,s,reference))
-    else:
-        voice=str(target/"voices"/("am_michael.pt" if d["voice"]=="Man" else "af_heart.pt"))
-        def generate(s, attempt):
-            parts=[a.detach().cpu().numpy() for _,_,a in model(s,voice=voice,speed=1.0) if a is not None]
-            return np.concatenate(parts) if parts else np.empty(0,dtype=np.float32)
-    start=time.monotonic()
-    output = Path(d["output"])
-    # CLI use without a host-managed anchor still locks each narration.
+        from voice import generate_checked, reference_clip, vox_kwargs, generate_with_reference_cache
+        from checkpoint import Checkpoint,atomic_audio,valid_wav
+    locked=engine=="vox" and d.get("consistency","Locked")=="Locked"
+    reference=Path(d["voiceReference"]) if locked and d.get("voiceReference") else None
+    anchor=Path(d["voiceAnchor"]) if locked and d.get("voiceAnchor") else None
+    if reference and not reference.is_file():raise ValueError("Saved voice reference is missing.")
     import tempfile
+    start=time.monotonic()
+    cache={}
     with tempfile.TemporaryDirectory(prefix="social-voice-") as temp:
-        anchor_path = anchor or Path(temp)/"anchor.wav"
-        with sf.SoundFile(output, "w", samplerate=rate, channels=1, subtype="PCM_16") as out:
-            for i, chunk in enumerate(chunks):
-                def retry(error):
-                    report("progress",stage="synthesis",message=f"Sentence {i+1} / {len(chunks)} · retrying defective waveform: {error}",percent=round(i*95/len(chunks)))
-                try:
-                    audio=generate_checked(lambda attempt:generate(chunk,attempt),rate,retry)
-                except ValueError as exc:
-                    raise ValueError(f"Sentence {i+1}: {exc}") from exc
-                if locked and reference is None:
-                    clip=reference_clip(audio,rate)
-                    if clip is not None:
-                        sf.write(str(anchor_path),clip,rate,subtype="PCM_16")
-                        reference=anchor_path
-                        report("progress",stage="synthesis",message=f"Voice reference established at sentence {i+1}; reusing it for remaining sentences.",percent=round(i*95/len(chunks)))
-                out.write(audio)
-                if i < len(chunks)-1: out.write(np.zeros(int(rate*float(d["pause"])), dtype=np.float32))
-                report("progress", stage="synthesis", message=f"Sentence {i+1} / {len(chunks)} · {device.upper()}"+(" · Voice locked" if reference else ""), percent=round((i+1)*95/len(chunks)), sentence=i+1, sentences=len(chunks), etaSeconds=round((time.monotonic()-start)*(len(chunks)-i-1)/(i+1)))
-    report("complete", sample_rate=rate, device=device, health=health,
-           voiceReference=bool(reference), voiceAnchor=bool(anchor and anchor.is_file()))
+        anchor_path=anchor or Path(temp)/"anchor.wav"
+        revision=json.loads((target/".social-model.json").read_text(encoding="utf-8")).get("revision") if (target/".social-model.json").exists() else None
+        signature={k:d.get(k) for k in ("engine","language","voice","style","emotion","tone","quality","consistency","pause","speed")}
+        signature["reference"]=digest(reference) if reference else None
+        cp=Checkpoint(d.get("checkpointDir") or Path(temp)/"checkpoints",chunks,rate,signature,revision)
+        completed=cp.completed()
+        if locked and not reference and valid_wav(anchor_path,rate):reference=anchor_path
+        if locked and not reference and completed:
+            for i in range(completed):
+                clip=reference_clip(cp.read(i,np),rate)
+                if clip is not None:
+                    atomic_audio(sf,anchor_path,clip,rate);reference=anchor_path;break
+        if engine=="vox":
+            def generate(s,attempt):
+                torch.manual_seed(42+attempt*997)
+                with torch.inference_mode():
+                    return generate_with_reference_cache(model,vox_kwargs(d,s,reference),cache)
+        else:
+            voice=str(target/"voices"/("am_michael.pt" if d["voice"]=="Man" else "af_heart.pt"))
+            def generate(s,attempt):
+                parts=[a.detach().cpu().numpy() for _,_,a in model(s,voice=voice,speed=1.0) if a is not None]
+                return np.concatenate(parts) if parts else np.empty(0,dtype=np.float32)
+        if completed:
+            report("progress",stage="synthesis",message=f"Resuming from {completed} saved segments.",percent=round(completed*95/len(chunks)),completed=completed,sentences=len(chunks),device=device)
+        for i in range(completed,len(chunks)):
+            report("progress",stage="synthesis",message=f"Rendering segment {i+1} / {len(chunks)} · {device.upper()}",percent=round(i*95/len(chunks)),completed=i,sentences=len(chunks),device=device)
+            def retry(error):
+                report("progress",stage="synthesis",message=f"Segment {i+1} / {len(chunks)} · retrying: {error}",percent=round(i*95/len(chunks)),completed=i,sentences=len(chunks),device=device)
+            try:audio=generate_checked(lambda attempt:generate(chunks[i],attempt),rate,retry)
+            except ValueError as exc:raise ValueError(f"Segment {i+1}: {exc}") from exc
+            if locked and reference is None:
+                clip=reference_clip(audio,rate)
+                if clip is not None:
+                    atomic_audio(sf,anchor_path,clip,rate);reference=anchor_path
+            cp.save(i,sf,audio)
+            report("progress",stage="synthesis",message=f"Saved segment {i+1} / {len(chunks)} · {device.upper()}"+(" · Voice locked" if reference else ""),percent=round((i+1)*95/len(chunks)),completed=i+1,sentences=len(chunks),device=device,etaSeconds=round((time.monotonic()-start)*(len(chunks)-i-1)/max(1,i+1-completed)))
+        cp.assemble(d["output"],float(d["pause"]))
+    report("complete",sample_rate=rate,device=device,health=health,voiceReference=bool(reference),voiceAnchor=bool(anchor and anchor.is_file()))
 
 def execute(action,data):
     if action=="install": install(data)
@@ -328,7 +348,13 @@ def execute(action,data):
         report("complete")
     elif action=="health":
         report("complete",health=runtime_health(data["engine"]))
-    elif action=="generate": synthesize(data)
+    elif action=="generate":
+        stop=threading.Event()
+        def heartbeat():
+            while not stop.wait(15):report("heartbeat")
+        thread=threading.Thread(target=heartbeat,daemon=True);thread.start()
+        try:synthesize(data)
+        finally:stop.set();thread.join()
     else: raise ValueError("Unknown operation.")
 
 def main():

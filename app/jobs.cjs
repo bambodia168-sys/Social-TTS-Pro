@@ -1,0 +1,38 @@
+'use strict';
+const fs=require('node:fs'),path=require('node:path'),{randomUUID}=require('node:crypto');
+const {atomicWrite,validate,syncDirectory,syncFile}=require('./core.cjs');
+const {waveInfo,isHistoryId}=require('./history.cjs');
+const keys=['text','engine','language','voice','quality','consistency','style','emotion','tone','speed','pause','device','format'];
+class JobStore{
+ constructor(root){this.root=path.join(root,'conversions');}
+ dir(id){if(!isHistoryId(id))throw Error('Invalid conversion ID.');return path.join(this.root,id);}
+ get(id){
+  const j=JSON.parse(fs.readFileSync(path.join(this.dir(id),'job.json'),'utf8'));
+  if(j.id!==id||!j.data)throw Error('Invalid saved conversion.');
+  return j;
+ }
+ create(data,reference,source='studio'){
+  const safe=validate(data),id=randomUUID(),job={id,data:Object.fromEntries(keys.filter(k=>safe[k]!==undefined).map(k=>[k,safe[k]])),source:source==='queue'?'queue':'studio',createdAt:new Date().toISOString(),state:'Saved',hasReference:!!reference};
+  fs.mkdirSync(this.root,{recursive:true});const stage=fs.mkdtempSync(path.join(this.root,'.pending-'));
+  try{if(reference){const dest=path.join(stage,'reference.wav');fs.copyFileSync(reference,dest);syncFile(dest);}atomicWrite(path.join(stage,'job.json'),job);fs.renameSync(stage,this.dir(id));syncDirectory(this.root);return job;}
+  catch(e){fs.rmSync(stage,{recursive:true,force:true});throw e;}
+ }
+ update(id,state,error=null){const j=this.get(id);j.state=state;j.error=error;atomicWrite(path.join(this.dir(id),'job.json'),j);return j;}
+ list(){
+  if(!fs.existsSync(this.root))return [];
+  const list=[];
+  for(const child of fs.readdirSync(this.root,{withFileTypes:true})){
+   if(!child.isDirectory()||!isHistoryId(child.name))continue;
+   try{
+    const j=this.get(child.name),dir=path.join(this.dir(j.id),'checkpoints');let total=0,done=0;
+    try{const plan=JSON.parse(fs.readFileSync(path.join(dir,'plan.json'),'utf8'));total=Number.isInteger(plan.total)?Math.min(100000,Math.max(0,plan.total)):0;
+     for(let i=0;i<total;i++){const f=path.join(dir,'segment-'+String(i).padStart(6,'0')+'.wav');try{const m=waveInfo(f);if(m.sampleRate!==plan.sampleRate)break;done++;}catch{break;}}
+    }catch{}
+    list.push({id:j.id,createdAt:j.createdAt,text:j.data.text.slice(0,150),engine:j.data.engine,voice:j.data.voice,quality:j.data.quality,source:j.source,state:j.state,completed:done,total,error:j.error||null});
+   }catch{}
+  }
+  return list.sort((a,b)=>b.createdAt.localeCompare(a.createdAt));
+ }
+ delete(id){this.get(id);fs.rmSync(this.dir(id),{recursive:true});}
+}
+module.exports={JobStore};
