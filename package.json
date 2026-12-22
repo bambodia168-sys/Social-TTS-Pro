@@ -1,7 +1,7 @@
 {
   "name": "social-tts-pro",
   "productName": "Social TTS Pro",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Local multilingual narration studio",
   "author": "Ton Samith <https://tonsamith.com>",
   "private": true,

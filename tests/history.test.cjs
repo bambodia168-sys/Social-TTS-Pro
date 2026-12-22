@@ -46,3 +46,15 @@ test('pending or malformed entries do not pollute committed history or destroy v
  fs.writeFileSync(store.file(bad.id,'entry.json'),'{broken');fs.mkdirSync(path.join(store.root,'.pending-crashed'));
  assert.deepEqual(store.list().map(x=>x.id),[good.id]);assert.ok(fs.existsSync(store.dir(bad.id)));assert.ok(fs.existsSync(path.join(store.root,'.pending-crashed')));
 }));
+
+test('new recording can retain measured elapsed time without modifying older entries',()=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'tts-perf-'));
+ try{
+  // Fixture uses the existing WAV helper in this suite.
+  const store=new HistoryStore(root),file=path.join(root,'audio.wav');
+  const b=Buffer.alloc(44+96000);b.write('RIFF',0);b.writeUInt32LE(b.length-8,4);b.write('WAVEfmt ',8);b.writeUInt32LE(16,16);b.writeUInt16LE(1,20);b.writeUInt16LE(1,22);b.writeUInt32LE(48000,24);b.writeUInt32LE(96000,28);b.writeUInt16LE(2,32);b.writeUInt16LE(16,34);b.write('data',36);b.writeUInt32LE(96000,40);fs.writeFileSync(file,b);
+  const settings={text:'test',engine:'vox',language:'en',voice:'Woman',style:'News Reader',emotion:'Neutral',tone:'Natural',quality:'Studio',consistency:'Locked',speed:1,pause:.25,device:'auto',format:'wav'};
+  const old=store.record(settings,file);const next=store.record(settings,file,null,{performance:{elapsedSeconds:12.5,resumed:true}});
+  assert.equal(store.get(old.id).performance,undefined);assert.deepEqual(store.get(next.id).performance,{elapsedSeconds:12.5,resumed:true});
+ }finally{fs.rmSync(root,{recursive:true,force:true});}
+});

@@ -1,10 +1,11 @@
-const {app,BrowserWindow,ipcMain,dialog,protocol,net,shell,nativeTheme,Tray,Menu,powerSaveBlocker} = require('electron');
-const fs=require('node:fs'), path=require('node:path'), os=require('node:os'), {pathToFileURL}=require('node:url');
+const {app,BrowserWindow,ipcMain,dialog,protocol,shell,nativeTheme,Tray,Menu,powerSaveBlocker} = require('electron');
+const fs=require('node:fs'), path=require('node:path'), os=require('node:os');
 const {spawn}=require('node:child_process'), {validate,atomicWrite,run}=require('./core.cjs');
 const {VOICES,ENGINES,PINS,DEFAULTS,findShared,workerEnvironment,findPython,cleanSettings,concise}=require('./runtime.cjs');
 const {SpeechSession}=require('./session.cjs');
 const {HistoryStore,isHistoryId}=require('./history.cjs');
 const {JobStore}=require('./jobs.cjs');
+const {resolveAudio,audioResponse,audioInfo,audioBuffer}=require('./audio.cjs');
 protocol.registerSchemesAsPrivileged([{scheme:'studio-audio',privileges:{standard:true,secure:true,supportFetchAPI:true,stream:true}}]);
 const smokeMode=process.argv.includes('--studio-smoke-test');
 if(smokeMode){
@@ -30,7 +31,8 @@ function voicePath(voice){
  if(!VOICES.includes(voice))throw Error('Unknown voice profile.');
  return path.join(root,'voice-profiles',voice.toLowerCase().replaceAll(' ','-')+'.wav');
 }
-function previewUrl(){return 'studio-audio://preview/audio.wav?t='+Date.now();}
+function previewUrl(){return lastHistoryId?'studio-audio://history/'+lastHistoryId+'.wav':'studio-audio://preview/audio.wav?t='+Date.now();}
+function ownedAudio(url){return resolveAudio(url,{preview:lastAudio,history,jobs});}
 function setPreview(file,voice,historyId=null,temp=null){
  const old=previewTemp;
  lastAudio=file;lastVoice=voice;lastHistoryId=historyId;previewTemp=temp;
@@ -111,18 +113,18 @@ function handle(name,fn){ipcMain.handle('studio:'+name,async(event,...args)=>{
 app.whenReady().then(()=>{
  root=app.getPath('userData');fs.mkdirSync(root,{recursive:true});history=new HistoryStore(root);jobs=new JobStore(root);settings=cleanSettings(read('settings.json',{}));const savedDir=read('settings.json',{}).ffmpegDir;if(typeof savedDir==='string'&&path.isAbsolute(savedDir))settings.ffmpegDir=savedDir;
  nativeTheme.themeSource=settings.theme;
- protocol.handle('studio-audio',request=>{
-  const url=new URL(request.url);let file;
-  try{
-   if(url.hostname==='preview'&&url.pathname==='/audio.wav')file=lastAudio;
-   else if(url.hostname==='segment'){
-    const match=/^\/([0-9a-f-]{36})\/(\d{1,6})\.wav$/.exec(url.pathname);
-    if(match&&isHistoryId(match[1]))file=jobs.segment(match[1],Number(match[2])).file;
-   }else if(url.hostname==='history'&&url.pathname.endsWith('.wav')){
-    const id=url.pathname.slice(1,-4);if(isHistoryId(id))file=history.audio(id);
-   }
-  }catch{}
-  return file?net.fetch(pathToFileURL(file).href,{headers:request.headers}):new Response('Not found',{status:404});
+ protocol.handle('studio-audio',request=>audioResponse(request,ownedAudio(request.url)));
+ handle('audioInfo',url=>{const file=ownedAudio(url);if(!file)throw Error('Recording unavailable.');return audioInfo(file);});
+ handle('audioBuffer',url=>{const file=ownedAudio(url);if(!file)throw Error('Recording unavailable.');return audioBuffer(file);});
+ handle('openAudio',async url=>{const file=ownedAudio(url);if(!file)throw Error('Recording unavailable.');const result=await shell.openPath(file);if(result)throw Error(result);return true;});
+ handle('previewInfo',()=>lastAudio?{url:previewUrl()}:null);
+ handle('latestPreview',()=>{
+  if(active||lastAudio)return null;
+  const entry=history.list().find(item=>item.hasAudio);
+  if(!entry)return null;
+  const file=history.audio(entry.id);
+  setPreview(file,null,entry.id); // Restore the last recording, not its script or voice selection.
+  return {url:previewUrl(),title:entry.title};
  });
  handle('historyList',()=>history.list());
  handle('historyGet',id=>history.get(id));
@@ -218,6 +220,7 @@ app.whenReady().then(()=>{
  handle('verify',e=>exclusive(async call=>{engineCheck(e);emit({engine:e,stage:'verify',message:'Verifying model integrity'});await workerCall(call,e,'verify',{});return status();}));
  handle('cancel',()=>{stop();return true;});
  async function generateSpeech(call,d,job,source='studio',resumeId=null){
+  const started=performance.now();
   const saved=resumeId?jobs.get(resumeId):null;
   d=validate(saved?saved.data:d);const e=d.engine;engineCheck(e);requireCompatiblePlatform();
   if(!fs.existsSync(python(e))||!fs.existsSync(path.join(modelRoot(),e,'.social-model.json')))throw Error('Install this model and runtime in Models first.');
@@ -250,7 +253,7 @@ app.whenReady().then(()=>{
    if(fs.statSync(out).size<=44)throw Error('Empty speech output.');
    const ref=locked?(reference||(result.voiceAnchor&&fs.existsSync(anchor)?anchor:null)):null;
    let entry;
-   try{entry=history.record(d,out,ref,{id:record.id,source:record.source,device:result.device||device});}catch(error){log('History save failed: '+error.message);}
+   try{entry=history.record(d,out,ref,{id:record.id,source:record.source,device:result.device||device,performance:{elapsedSeconds:Math.max(.001,(performance.now()-started)/1000),resumed:!!saved}});}catch(error){log('History save failed: '+error.message);}
    if(entry){
     const file=history.file(entry.id,'audio.wav'),savedRef=entry.hasReference?history.file(entry.id,'reference.wav'):null;
     setPreview(file,savedRef?{voice:d.voice,anchor:savedRef}:null,entry.id);
@@ -337,27 +340,45 @@ app.whenReady().then(()=>{
  win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
  win.webContents.on('will-navigate',event=>event.preventDefault());
  if(smokeMode){
-  const fixture=path.join(root,'smoke-history.wav'),rate=48000,frames=rate;
+  const fixture=path.join(root,'smoke-history.wav'),longFixture=path.join(root,'smoke-3m08.wav'),rate=48000,frames=rate;
   const b=Buffer.alloc(44+frames*2);b.write('RIFF',0);b.writeUInt32LE(b.length-8,4);b.write('WAVEfmt ',8);b.writeUInt32LE(16,16);b.writeUInt16LE(1,20);b.writeUInt16LE(1,22);b.writeUInt32LE(rate,24);b.writeUInt32LE(rate*2,28);b.writeUInt16LE(2,32);b.writeUInt16LE(16,34);b.write('data',36);b.writeUInt32LE(frames*2,40);
+  for(let i=0;i<frames;i++)b.writeInt16LE(Math.round(3000*Math.sin(2*Math.PI*220*i/rate)),44+i*2);
   fs.writeFileSync(fixture,b);
+  // Match the reported 3m08s 48 kHz mono WAV. Real FFmpeg output can include
+  // metadata chunks between fmt and data; exercise long-range seeking.
+  const seconds=188,pcmBytes=rate*seconds*2,long=Buffer.alloc(56+pcmBytes);
+  b.copy(long,0,0,36);long.writeUInt32LE(long.length-8,4);long.write('LIST',36);long.writeUInt32LE(4,40);long.write('INFO',44);long.write('data',48);long.writeUInt32LE(pcmBytes,52);
+  for(let i=0;i<seconds;i++)b.copy(long,56+i*rate*2,44);
+  fs.writeFileSync(longFixture,long);
   const fixtureData={...DEFAULTS,text:'History test Khmer: សួស្តី',engine:'vox',language:'mixed',voice:'Woman'};
-  history.record(fixtureData,fixture,fixture);
+  history.record(fixtureData,longFixture,fixture);
   history.record({...fixtureData,text:'Queue history test'},fixture,null,{source:'queue'});
   const interrupted=jobs.create({...fixtureData,text:'Interrupted fixture'},fixture);
   const cp=path.join(jobs.dir(interrupted.id),'checkpoints');fs.mkdirSync(cp);atomicWrite(path.join(cp,'plan.json'),{total:3,sampleRate:rate});fs.copyFileSync(fixture,path.join(cp,'segment-000000.wav'));
   jobs.update(interrupted.id,'Paused');
-  fs.unlinkSync(fixture);
+  fs.unlinkSync(fixture);fs.unlinkSync(longFixture);
  }
  win.loadFile(path.join(__dirname,'index.html'));
  if(smokeMode){
   win.webContents.once('did-finish-load',async()=>{
    try{
     const result=await win.webContents.executeJavaScript(`(async()=>{
-      const $=id=>document.getElementById(id), wait=async(fn)=>{for(let i=0;i<100;i++){if(fn())return;await new Promise(r=>setTimeout(r,80));}throw Error('UI smoke timeout');};
+      const $=id=>document.getElementById(id), wait=async(fn,label='UI')=>{for(let i=0;i<150;i++){if(fn())return;await new Promise(r=>setTimeout(r,80));}throw Error(label+' smoke timeout');};
+      async function playback(id,seekAt=0,expectedDuration=188){
+       const audio=$(id),player=document.querySelector('[data-player="'+id+'"]'),play=player.querySelector('.player-play'),seek=player.querySelector('.player-seek');
+       await wait(()=>audio.readyState>=1&&Math.abs(audio.duration-expectedDuration)<.1,id+' metadata');
+       await wait(()=>player.querySelectorAll('.player-wave rect').length>0,id+' waveform');
+       audio.muted=true;
+       if(seekAt){seek.value=String(seekAt);seek.dispatchEvent(new Event('input'));await wait(()=>Math.abs(audio.currentTime-seekAt)<.5&&!audio.seeking,id+' seek');}
+       if(!audio.paused)play.click();
+       play.click();await wait(()=>!audio.paused&&audio.currentTime>seekAt+.12,id+' playback');
+       play.click();await wait(()=>audio.paused,id+' pause');
+      }
       await wait(()=>document.querySelectorAll('.model-row').length===2&&$('default-speed'));
       if($('quality').value!=='Studio'||$('consistency').value!=='Locked')throw Error('Voice quality defaults missing');
       const profiles=await window.studio.voiceProfiles();if(!profiles.ok||profiles.value.saved.length!==0)throw Error('Voice profile state invalid');
       await wait(()=>$('themeLabel').textContent==='Light mode'&&!$('recoveryPanel').hidden);
+      await wait(()=>$('message').textContent.startsWith('Last recording:')&&!$('export').disabled,'existing Studio preview');
       const recovery=await window.studio.pendingJobs();if(!recovery.ok||recovery.value[0].completed!==1||recovery.value[0].total!==3||recovery.value[0].audioSeconds!==1)throw Error('Checkpoint recovery failed');
       if($('device').value!=='auto'||!$('computeHint').textContent.includes('Check hardware'))throw Error('Compute mode not visible');
       const invalid=await window.studio.jobSegment(recovery.value[0].id,1);if(invalid.ok)throw Error('Unfinished segment exposed');
@@ -365,6 +386,8 @@ app.whenReady().then(()=>{
       document.querySelector('.recovery-actions button[title="Play the latest saved segment"]').click();
       await wait(()=>!$('segmentPreview').hidden&&Number.isFinite($('segmentAudio').duration)&&$('segmentAudio').duration>0);
       await wait(()=>!document.querySelector('[data-player=segmentAudio] .player-play').disabled);
+      $('segmentAudio').muted=true;window.studioPlayer.pause('segmentAudio');$('segmentAudio').currentTime=0;
+      await playback('segmentAudio',0,1);
       $('closeSegment').click();if(!$('segmentPreview').hidden)throw Error('Segment player close failed');
       $('themeToggle').click();await wait(()=>document.documentElement.dataset.theme==='light');
       const theme=await window.studio.settings();if(!theme.ok||theme.value.theme!=='light')throw Error('Theme persistence failed');
@@ -380,9 +403,19 @@ app.whenReady().then(()=>{
       await wait(()=>$('historyTitle').textContent==='Saved Khmer news');
       await wait(()=>Number.isFinite($('historyAudio').duration)&&$('historyAudio').duration>0);
       await wait(()=>!document.querySelector('[data-player=historyAudio] .player-play').disabled);
+      await playback('historyAudio',74);
       $('historyRestore').click();
       await wait(()=>$('history').hidden&&$('text').value.includes('History test Khmer')&&!$('export').disabled);
       if($('historyVoiceSelected').hidden)throw Error('History voice restore failed');
+      await playback('audio',130);
+      // Force a media-load failure in the test only; verify independent local
+      // byte-buffer fallback really decodes and plays the same long recording.
+      if(!$('audio').src.startsWith('blob:')){
+       $('audio').dispatchEvent(new Event('error'));
+       await wait(()=>$('audio').src.startsWith('blob:')&&$('audio').readyState>=1,'local byte fallback');
+      }
+      await playback('audio',100);
+      if(!$('audio').src.startsWith('blob:'))throw Error('Local fallback not used');
       $('clearHistoryVoice').click();
       document.querySelector('.settings-nav').click();
       if($('settings').hidden)throw Error('Settings failed to open');
@@ -398,11 +431,11 @@ app.whenReady().then(()=>{
       $('addQueue').click();document.querySelector('[data-page="queue"]').click();
       await wait(()=>$('queueList').textContent.includes('Test Khmer'));
       return true;
-    })()`);
+    })()`,true);
     app.exit(result?0:1);
    }catch(e){console.error(e);app.exit(1);}
   });
-  setTimeout(()=>app.exit(1),30000).unref();
+  setTimeout(()=>app.exit(1),65000).unref();
  }
 
 });

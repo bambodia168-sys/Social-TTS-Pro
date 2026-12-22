@@ -28,7 +28,7 @@ class HistoryStore{
  constructor(root){this.root=path.join(root,'history');}
  dir(id){if(!isHistoryId(id))throw Error('Invalid history entry.');return path.join(this.root,id);}
  file(id,name){if(!['entry.json','audio.wav','reference.wav'].includes(name))throw Error('Invalid history file.');return path.join(this.dir(id),name);}
- record(data,audio,reference=null,{source='studio',device=null,id=randomUUID()}={}){
+ record(data,audio,reference=null,{source='studio',device=null,id=randomUUID(),performance=null}={}){
   const safe=validate(data),meta=waveInfo(audio);
   if(!isHistoryId(id))throw Error('Invalid history entry.');
   if(fs.existsSync(this.dir(id))){
@@ -37,6 +37,7 @@ class HistoryStore{
    throw Error('History entry already exists.');
   }
   const entry={id,title:excerpt(safe.text,72)||'Untitled narration',createdAt:new Date().toISOString(),source:source==='queue'?'queue':'studio',device:device||safe.device||'cpu',...meta,data:Object.fromEntries(DATA_KEYS.filter(k=>safe[k]!==undefined).map(k=>[k,safe[k]]))};
+  if(performance&&Number.isFinite(performance.elapsedSeconds)&&performance.elapsedSeconds>0)entry.performance={elapsedSeconds:performance.elapsedSeconds,resumed:!!performance.resumed};
   fs.mkdirSync(this.root,{recursive:true});
   const stage=fs.mkdtempSync(path.join(this.root,'.pending-'));
   try{
