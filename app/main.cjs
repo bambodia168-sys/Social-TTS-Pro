@@ -400,7 +400,8 @@ app.whenReady().then(()=>{
       if($('quality').value!=='Studio'||$('consistency').value!=='Locked')throw Error('Voice quality defaults missing');
       const profiles=await window.studio.voiceProfiles();if(!profiles.ok||profiles.value.saved.length!==0)throw Error('Voice profile state invalid');
       await wait(()=>$('themeLabel').textContent==='Light mode'&&!$('recoveryPanel').hidden);
-      await wait(()=>$('message').textContent.startsWith('Last recording:')&&!$('export').disabled,'existing Studio preview');
+      await wait(()=>!$('export').disabled&&Number.isFinite($('audio').duration)&&$('audio').duration>0,'existing Studio preview');
+      if($('message').textContent.includes('Last recording:')||document.querySelector('.audio-info')||!$('cancel').hidden)throw Error('Old preview labels or idle pause are visible');
       const recovery=await window.studio.pendingJobs();if(!recovery.ok||recovery.value[0].completed!==1||recovery.value[0].total!==3||recovery.value[0].audioSeconds!==1)throw Error('Checkpoint recovery failed');
       if($('device').value!=='auto'||!$('computeHint').textContent.includes('Check hardware'))throw Error('Compute mode not visible');
       const invalid=await window.studio.jobSegment(recovery.value[0].id,1);if(invalid.ok)throw Error('Unfinished segment exposed');
@@ -470,10 +471,45 @@ app.whenReady().then(()=>{
       await wait(()=>$('queueList').textContent.includes('Test Khmer'));
       return true;
     })()`,true);
-    app.exit(result?0:1);
+    if(!result)throw Error('Functional smoke failed');
+    // Reuse the actual packaged Chromium renderer and verify geometry at both
+    // supported sizes in both themes, not just class names.
+    for(const [width,height] of [[1280,850],[820,620]]){
+     win.setSize(width,height);
+     await new Promise(r=>setTimeout(r,250));
+     for(const theme of ['dark','light']){
+      const layout=await win.webContents.executeJavaScript(`(async()=>{
+       const $=id=>document.getElementById(id),rect=e=>e.getBoundingClientRect();
+       document.querySelector('[data-page="studio"]').click();
+       if(document.documentElement.dataset.theme!=='${theme}')$('themeToggle').click();
+       for(let i=0;i<50&&document.documentElement.dataset.theme!=='${theme}';i++)await new Promise(r=>setTimeout(r,40));
+       if(document.documentElement.dataset.theme!=='${theme}')throw Error('Failed layout theme switch');
+       // Hide only the synthetic interrupted-job fixture, exercising the normal
+       // idle dock without changing any conversion data.
+       $('recoveryPanel').hidden=true;$('message').textContent='';$('studio').scrollTop=0;
+       await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+       const player=document.querySelector('[data-player=audio]'),dock=document.querySelector('.transport'),seek=player.querySelector('.player-seek'),wave=player.querySelector('.player-wave'),footer=$('appFooter'),gear=document.querySelector('.settings-nav'),actions=document.querySelector('.studio-actions .actions');
+       const p=rect(player),d=rect(dock),s=rect(seek),w=rect(wave),f=rect(footer),g=rect(gear),a=rect(actions);
+       const fail=reason=>{throw Error(reason+' · '+innerWidth+'×'+innerHeight+' · '+document.documentElement.dataset.theme+' '+JSON.stringify({player:p.width,dock:d.width,seek:s.width,wave:w.width,footer:f.bottom,actions:a.bottom,screen:innerHeight}));};
+       if(Math.abs(p.width-d.width)>3||s.width<p.width-34||w.width<p.width-34)fail('Audio player, waveform or scrubber is not full width');
+       if(p.x<d.x-1||p.right>d.right+1||player.scrollWidth>player.clientWidth+2)fail('Player overflows horizontally');
+       if(a.top<p.bottom-1||a.bottom>f.top+2)fail('Action row overlaps player or footer');
+       if(Math.abs(f.bottom-innerHeight)>2||!footer.textContent.includes('v0.1.8')||!footer.textContent.includes('Ton Samith'))fail('Main footer not at bottom');
+       if(innerHeight-g.bottom>50||!gear.closest('aside')||document.querySelector('aside').innerText.includes('Offline-first'))fail('Settings is not at bottom left');
+       if(!$('cancel').hidden||$('cancel').closest('.studio-actions')||document.querySelector('.audio-info'))fail('Redundant controls or preview caption');
+       // Exercise active and idle state transitions independently of real inference.
+       if(!begin('studio','generate','Simulated render','vox'))fail('Could not enter render state');
+       if($('cancel').hidden||$('cancel').disabled||$('cancel').textContent!=='Pause conversion'||!$('cancel').closest('#studioTask'))fail('Conversion pause not available in progress card');
+       finish();if(!$('cancel').hidden)fail('Pause should be hidden when idle');
+       return {width:innerWidth,height:innerHeight,theme:document.documentElement.dataset.theme,player:Math.round(p.width),scrubber:Math.round(s.width)};
+      })()`,true);
+      console.log('Responsive Studio layout PASS '+JSON.stringify(layout));
+     }
+    }
+    app.exit(0);
    }catch(e){console.error(e);app.exit(1);}
   });
-  setTimeout(()=>app.exit(1),65000).unref();
+  setTimeout(()=>app.exit(1),85000).unref();
  }
 
 });

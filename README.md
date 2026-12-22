@@ -6,10 +6,10 @@
 
 Social TTS Pro converts Khmer, English, Chinese, and mixed-language scripts into narration for news, education, videos, audiobooks, and character dialogue without paid speech APIs.
 
-**Status:** v0.1.7 — voice library, pronunciation controls, editable segment archive and performance candidate; production multilingual synthesis and signing verification remain release gates. See [implementation status](docs/IMPLEMENTATION_STATUS.md).
+**Status:** v0.1.8 — responsive full-width audio dock and main footer candidate; production multilingual synthesis and signing verification remain release gates. See [implementation status](docs/IMPLEMENTATION_STATUS.md).
 
 ## Product metadata
-- Version: 0.1.7 (development candidate)
+- Version: 0.1.8 (development candidate)
 - Author: Ton Samith
 - Website: https://tonsamith.com
 - Target: Windows x64 and macOS Apple Silicon; Intel macOS shell builds are provided for development, but the pinned Intel speech runtime is not supported yet
@@ -85,3 +85,7 @@ All 54 local regression tests passed, including exact byte ranges for a 188-seco
 - **Performance:** reuse encoded reference features between warm jobs when the reference content and loaded model/device match; only one cached reference is retained. Checkpoint validation seeks to the final frame rather than reading an entire PCM segment twice. Optional CPU thread count in Settings (Automatic keeps PyTorch defaults); actual model preparation time, warm/cold status, thread count and existing render metrics are shown. Neither acceleration nor thread tuning changes Studio's 20 synthesis steps. GPU speedup is not guaranteed; benchmark the same script on the target device.
 - **Audio:** retain bounded active-speech leveling, headroom and smooth segment boundaries, add DC-offset removal before the level measurement. Objective checks cannot establish Khmer pronunciation, naturalness or identical speaker identity.
 - Existing models, drafts, named presets, History and long-form checkpoints are preserved. No automatic installation; native packaging and real speech review are required before production release.
+
+
+### Full-width responsive audio dock (v0.1.8)
+Studio removes the preview title and restored-recording title. The shared glass-style audio player places its waveform and seek slider across the entire available width, independent of the playback controls. Generate and Export occupy a separate compact action row. Playback pause stays in the player; the conversion-specific pause is visible only inside the active conversion progress card so resumable work still has a stop control. Operation errors and meaningful status messages remain accessible. Settings is the last sidebar item, and the application version and author are in a main-area footer. Light and dark themes use translucent surfaces; the workspace scrolls independently of the main footer on compact windows.

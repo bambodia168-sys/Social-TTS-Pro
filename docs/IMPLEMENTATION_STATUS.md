@@ -112,3 +112,10 @@ The Kokoro setup explicitly installs its English spaCy model during model instal
 - Warm reference cache keyed by content within a loaded model/device, efficient structural WAV checkpoint validation, optional worker thread count and measured model-load telemetry. Studio quality remains 20 steps. Actual CPU/MPS throughput and perceptual quality remain target-hardware tests.
 - DC-offset removal before bounded active-speech normalization, retaining signal rejection and retry behavior.
 - 31 Node + 32 Python regression tests passed locally (63 total). Native CI smoke extends existing 188-second playback fixture with archived segment text and playback, independent named voice save/play/rename/use, CPU settings, and preserved existing playback checks. A standalone local browser test could not launch because the Chromium executable was absent; native UI results pending. Real inference and full production signing gates remain open.
+
+
+# v0.1.8 — responsive glass playback dock
+- Removed visible preview/last-recording labels and sidebar Offline-first status; restored recording still loads automatically and remains playable. Moved app version/author to the main footer and kept Settings at bottom left.
+- Full-width waveform and scrubber with theme-aware translucent player surface, compact transport, separate generation/export actions, independent page scrolling and active-task-only Pause conversion.
+- Shared player keeps actual playback/seek/mute/speed, streaming, fallback, retry, and system-player controls. Ready/playing redundant text is removed; loading/error/empty feedback is retained.
+- 34 Node + 32 Python local regression tests, syntax and HTML ID validation. Native smoke adds actual renderer geometry checks at standard and compact dimensions in both themes, as well as active/idle conversion button assertions. Native results pending; real speech and production signing release gates unchanged.

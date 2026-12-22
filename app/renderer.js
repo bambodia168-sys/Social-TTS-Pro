@@ -52,7 +52,11 @@ function update(){
  $('generate').lastChild.textContent=active?.page==='studio'&&active?.type==='generate'?' Generating…':' Generate speech';
  $('export').disabled=busy()||!audioReady;$('addQueue').disabled=busy()||!$('text').value.trim()||queue.length>=100;
  $('runQueue').disabled=busy()||!queue.some(q=>q.state!=='Exported');$('clearQueue').disabled=busy()||!queue.length;
- for(const id of ['cancel','modelCancel','queueCancel','backgroundCancel'])$(id).disabled=!busy();
+ for(const id of ['modelCancel','queueCancel','backgroundCancel'])$(id).disabled=!busy();
+ const studioActive=active?.page==='studio';
+ $('cancel').hidden=!studioActive;$('cancel').disabled=!studioActive||Boolean(active?.cancelling);
+ $('cancel').textContent=active?.cancelling?'Stopping…':active?.type==='generate'?'Pause conversion':'Cancel operation';
+ $('message').classList.toggle('task-running',studioActive);
  for(const id of ['applyDefaults','saveSettings','chooseFfmpeg','cpuThreads'])$(id).disabled=busy();
  document.querySelectorAll('.model-action').forEach(b=>b.disabled=busy()||b.dataset.enabled!=='yes');
  for(const id of ['historyReuse','historyRestore','historyName','historyRename','historyFormat','historyExport','historyDelete'])$(id).disabled=busy()||!historyEntry||((id==='historyReuse')&&!historyEntry.hasReference)||((id==='historyExport'||id==='historyRestore')&&!historyEntry.hasAudio);
@@ -78,7 +82,7 @@ function page(name){
 }
 document.querySelectorAll('.nav').forEach(n=>n.onclick=()=>page(n.dataset.page));
 $('backgroundView').onclick=()=>{if(active)page(active.page);};
-$('backgroundCancel').onclick=$('cancel').onclick=$('modelCancel').onclick=$('queueCancel').onclick=()=>{if(active){msg(active.page,active.type==='generate'||active.type==='batch'?'Pausing · saved segments retained…':'Cancelling…');invoke('cancel').catch(e=>showError(active?.page||currentPage,e));}};
+$('backgroundCancel').onclick=$('cancel').onclick=$('modelCancel').onclick=$('queueCancel').onclick=()=>{if(active&&!active.cancelling){active.cancelling=true;const pending=active;msg(active.page,active.type==='generate'||active.type==='batch'?'Pausing · saved segments retained…':'Cancelling…');if(active.page==='studio')$('studioDetail').textContent=$('message').textContent;update();invoke('cancel').catch(e=>{if(active===pending){active.cancelling=false;update();}showError(active?.page||currentPage,e);});}};
 function begin(page,type,message,engine){
  if(active)return false;
  active={page,type,start:Date.now(),engine,message};lastWorkerSignal=Date.now();if(page==='studio'){
@@ -90,7 +94,7 @@ function begin(page,type,message,engine){
  }clearError(page);msg(page,message);
  const task=tasks[page];if(task){$(task[0]).hidden=false;$(task[1]).textContent=message;$(task[3]).removeAttribute('value');$(task[4]).textContent='';}
  if(page==='models')$('downloadMetrics').hidden=true;
- $('backgroundText').textContent=message;update();renderQueue();renderRecovery();return true;
+ $('backgroundText').textContent=message;update();renderQueue();renderRecovery();if(page==='studio'&&currentPage==='studio')$('studioTask').scrollIntoView({block:'nearest'});return true;
 }
 function finish(message){if(!active)return;const page=active.page,task=tasks[page];if(task){$(task[0]).hidden=true;$(task[3]).removeAttribute('value');}if(page==='studio')closeSegment();if(message)msg(page,message);active=null;update();renderQueue();renderRecovery();}
 const bytes=n=>n==null||!Number.isFinite(n)?'—':n>=1024**3?(n/1024**3).toFixed(2)+' GB':n>=1024**2?(n/1024**2).toFixed(1)+' MB':n>=1024?(n/1024).toFixed(1)+' KB':Math.round(n)+' B';
@@ -393,10 +397,10 @@ function createDefaults(){
 function displaySettings(){for(const key of Object.keys(defaultIds))if(settings[key]!==undefined)$('default-'+key).value=settings[key];$('defaultFallback').checked=settings.fallback!==false;$('defaultKeepWarm').checked=settings.keepWarm!==false;$('defaultBackground').checked=settings.background!==false;$('cpuThreads').value=String(settings.cpuThreads||0);applyTheme(settings.theme||'dark');}
 function getSettings(){const out={};for(const key of Object.keys(defaultIds))out[key]=['speed','pause'].includes(key)?Number($('default-'+key).value):$('default-'+key).value;out.fallback=$('defaultFallback').checked;out.keepWarm=$('defaultKeepWarm').checked;out.background=$('defaultBackground').checked;out.cpuThreads=Number($('cpuThreads').value);return out;}
 function applySettings(value){if(value.engine==='vox'&&value.device)lastVoxDevice=value.device;historyVoiceId=value.historyVoiceId||null;libraryVoiceId=value.libraryVoiceId||null;$('pronunciation').value=value.pronunciation||'';for(const id of ['engine','language','quality','consistency','speed','pause','device','format'])if(value[id]!==undefined)$(id).value=value[id];update();for(const id of ['voice','style','emotion','tone'])if(value[id]!==undefined&&Array.from($(id).options).some(o=>o.value===value[id]))$(id).value=value[id];update();}
-async function readInfo(){info=await invoke('info');$('dataPath').textContent=info.root;$('modelsPath').textContent=info.models;$('diskFree').textContent=info.freeBytes!=null?bytes(info.freeBytes)+' available':'Available disk space unknown';$('ffmpegPath').textContent=info.ffmpeg||'Not detected · choose a folder';$('hardwareInfo').textContent=info.platform+' · '+info.architecture+' · '+info.cpuCount+' available CPU threads';$('appVersion').textContent='v'+info.version;document.querySelector('.sidebar-status small').textContent='v'+info.version+' · Ton Samith';}
+async function readInfo(){info=await invoke('info');$('dataPath').textContent=info.root;$('modelsPath').textContent=info.models;$('diskFree').textContent=info.freeBytes!=null?bytes(info.freeBytes)+' available':'Available disk space unknown';$('ffmpegPath').textContent=info.ffmpeg||'Not detected · choose a folder';$('hardwareInfo').textContent=info.platform+' · '+info.architecture+' · '+info.cpuCount+' available CPU threads';$('appVersion').textContent='v'+info.version;$('footerVersion').textContent='v'+info.version;}
 $('saveSettings').onclick=async()=>{try{settings=await invoke('saveSettings',getSettings());displaySettings();msg('settings','Settings saved.');}catch(e){showError('settings',e);}};
 $('applyDefaults').onclick=async()=>{try{settings=await invoke('saveSettings',getSettings());displaySettings();applySettings(settings);await save();page('studio');msg('studio','Studio defaults applied.');}catch(e){showError('settings',e);}};
 $('chooseFfmpeg').onclick=async()=>{try{await invoke('chooseFfmpeg');await readInfo();await refresh();msg('settings','FFmpeg location checked. Use Check runtime in Models.');}catch(e){showError('settings',e);}};
 $('openStorage').onclick=()=>invoke('openData').then(result=>{if(result)throw Error(result);}).catch(e=>showError('settings',e));
 $('viewLogs').onclick=()=>invoke('logs').then(log=>$('technicalLog').textContent=log||'No logs yet.').catch(e=>showError('settings',e));
-(async()=>{update();createDefaults();try{settings=await invoke('settings');displaySettings();applySettings(settings);const saved=await invoke('load');if(saved){if(typeof saved.text==='string')$('text').value=saved.text;applySettings(saved);}queue.push(...(await invoke('loadQueue')).filter(q=>q&&q.data).slice(0,100).map(q=>({...q,state:q.state==='Generating'?'Interrupted':q.state})));renderQueue();await refresh();await readInfo();await refreshHistory();await refreshVoices();await refreshRecovery();const last=await invoke('latestPreview');if(last&&!busy()&&!audioReady){window.studioPlayer.set('audio',last.url);audioReady=true;msg('studio','Last recording: '+last.title);update();}}catch(e){showError('studio',e);}})();
+(async()=>{update();createDefaults();try{settings=await invoke('settings');displaySettings();applySettings(settings);const saved=await invoke('load');if(saved){if(typeof saved.text==='string')$('text').value=saved.text;applySettings(saved);}queue.push(...(await invoke('loadQueue')).filter(q=>q&&q.data).slice(0,100).map(q=>({...q,state:q.state==='Generating'?'Interrupted':q.state})));renderQueue();await refresh();await readInfo();await refreshHistory();await refreshVoices();await refreshRecovery();const last=await invoke('latestPreview');if(last&&!busy()&&!audioReady){window.studioPlayer.set('audio',last.url);audioReady=true;update();}}catch(e){showError('studio',e);}})();

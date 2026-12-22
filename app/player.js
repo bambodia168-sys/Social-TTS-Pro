@@ -3,7 +3,7 @@
  const icon={play:'M9 5v14l12-7z',pause:'M9 5v14M16 5v14',back:'M3 12a9 9 0 1 1 4 7M3 4v8h8',forward:'M21 12a9 9 0 1 0-4 7M21 4v8h-8',volume:'M3 9v6h4l5 4V5L7 9H3M16 9a4 4 0 0 1 0 6M19 6a8 8 0 0 1 0 12',muted:'M3 9v6h4l5 4V5L7 9H3M16 9l6 6m0-6-6 6',retry:'M20 11a8 8 0 0 0-14-5L3 9m0-5v5h5',external:'M13 5h6v6M19 5l-9 9M11 5H5v14h14v-6'};
  const make=(tag,cls)=>{const n=document.createElement(tag);if(cls)n.className=cls;return n;};
  const svgEl=tag=>document.createElementNS('http://www.w3.org/2000/svg',tag);
- const setIcon=(b,key)=>{b.replaceChildren();const svg=svgEl('svg'),p=svgEl('path');svg.setAttribute('viewBox','0 0 24 24');p.setAttribute('d',icon[key]);svg.append(p);b.append(svg);};
+ const setIcon=(b,key)=>{if(b.dataset.glyph===key)return;b.dataset.glyph=key;b.replaceChildren();const svg=svgEl('svg'),p=svgEl('path');svg.setAttribute('viewBox','0 0 24 24');p.setAttribute('d',icon[key]);svg.append(p);b.append(svg);};
  const button=(label,key,cls='')=>{const b=make('button','player-button '+cls);b.type='button';b.title=label;b.setAttribute('aria-label',label);setIcon(b,key);return b;};
  const time=s=>Number.isFinite(s)?(s>=3600?Math.floor(s/3600)+':':'')+String(Math.floor(s/60)%60).padStart(2,'0')+':'+String(Math.floor(s%60)).padStart(2,'0'):'00:00';
  const players=new Map();
@@ -17,7 +17,8 @@
   speed.setAttribute('aria-label','Playback speed');speed.title='Playback speed';for(const n of [.75,1,1.25,1.5,2])speed.append(new Option(n+'×',String(n)));speed.value='1';
   wave.setAttribute('class','player-wave');wave.setAttribute('viewBox','0 0 288 38');wave.setAttribute('preserveAspectRatio','none');wave.setAttribute('aria-hidden','true');
   status.setAttribute('role','status');status.textContent='No recording selected';
-  transport.append(back,play,next);timeline.append(wave,seek,stamp);controls.append(speed,mute,volume);foot.append(status,retry,open);root.append(transport,timeline,controls,foot);
+  transport.append(back,play,next);timeline.append(wave,seek);controls.append(speed,mute,volume,retry,open);foot.append(status);root.append(timeline,transport,stamp,controls,foot);
+  seek.title='Drag to seek';
   function paintWave(){
    wave.replaceChildren();lastPaint=-1;
    if(!peaks.length){wave.classList.add('unavailable');return;}
@@ -30,12 +31,12 @@
    play.disabled=!source||!!failure;for(const n of [back,next,seek])n.disabled=!seekable;
    for(const n of [mute,volume,speed,open])n.disabled=!source;
    retry.hidden=!failure;open.hidden=!source;
-   seek.max=duration||1;seek.value=seekable?audio.currentTime:0;
+   seek.max=duration||1;seek.value=seekable?audio.currentTime:0;seek.style.setProperty('--position',String(duration?Math.min(100,Math.max(0,audio.currentTime/duration*100)):0)+'%');
    stamp.textContent=time(audio.currentTime)+' / '+time(duration);
    setIcon(play,audio.paused?'play':'pause');play.setAttribute('aria-label',audio.paused?'Play':'Pause');play.title=audio.paused?'Play':'Pause';
    setIcon(mute,audio.muted||audio.volume===0?'muted':'volume');mute.setAttribute('aria-label',audio.muted?'Unmute':'Mute');
    volume.value=audio.muted?0:audio.volume;
-   status.textContent=failure||(!source?'No recording selected':loading?'Loading recording…':audio.paused?'Ready to play':'Playing');
+   status.textContent=failure||(!source?'No audio yet':loading?'Loading recording…':'');foot.hidden=!!source&&!failure&&!loading;
    root.dataset.state=failure?'error':loading?'loading':source?'ready':'empty';
    const pos=duration?Math.floor(audio.currentTime/duration*peaks.length):0;
    if(pos!==lastPaint){lastPaint=pos;Array.from(wave.children).forEach((bar,i)=>bar.classList.toggle('played',i<pos));}
